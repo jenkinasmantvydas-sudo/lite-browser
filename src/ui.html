@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lite-browser toolbar</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --strip: #16171a;
+    --bar: #25272c;
+    --tab: #25272c;
+    --hover: #30333a;
+    --fg: #e8eaed;
+    --muted: #9aa0a6;
+    --accent: #8ab4f8;
+    --field: #14151a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bar); color: var(--fg);
+    font: 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
+
+  /* ---- Row 1: tab strip (40px) ---- */
+  #strip {
+    display: flex; align-items: flex-end; gap: 2px;
+    height: 40px; padding: 6px 8px 0; background: var(--strip);
+  }
+  #tabs { display: flex; gap: 2px; min-width: 0; flex: 0 1 auto; }
+  .tab {
+    display: flex; align-items: center; gap: 6px;
+    flex: 0 1 210px; min-width: 56px; height: 34px; padding: 0 6px 0 12px;
+    border-radius: 8px 8px 0 0; color: var(--muted); cursor: default;
+  }
+  .tab:hover { background: var(--hover); }
+  .tab.active { background: var(--tab); color: var(--fg); }
+  .tab.suspended .title { opacity: .55; font-style: italic; }
+  .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .close, #new, .nav {
+    display: grid; place-items: center; border: 0; background: transparent;
+    color: var(--muted); border-radius: 50%; cursor: pointer; padding: 0;
+  }
+  .close { width: 20px; height: 20px; font-size: 15px; }
+  .close:hover, #new:hover, .nav:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+  #new { width: 28px; height: 28px; font-size: 18px; margin: 0 0 3px 4px; flex: none; }
+
+  /* ---- Row 2: navigation bar (44px) ---- */
+  #bar { display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 10px; background: var(--bar); }
+  .nav { width: 30px; height: 30px; flex: none; }
+  .nav svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #address {
+    flex: 1; min-width: 0; height: 30px; padding: 0 14px; margin-left: 4px;
+    border: 1px solid transparent; border-radius: 15px;
+    background: var(--field); color: var(--fg); font: inherit; font-size: 13.5px; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  #address:focus { border-color: var(--accent); }
+
+  /* Ad blocker shield + blocked-count badge */
+  #shield { position: relative; margin-left: 4px; }
+  #shield.on { color: var(--accent); }
+  #badge {
+    display: none; position: absolute; top: -1px; right: -3px;
+    min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
+    background: var(--accent); color: #111; font-size: 9.5px; font-weight: 600;
+    line-height: 15px; text-align: center;
+  }
+  #shield.has #badge { display: block; }
+</style>
+</head>
+<body>
+  <div id="strip">
+    <div id="tabs"></div>
+    <button id="new" title="New tab (Ctrl+T)">+</button>
+  </div>
+  <div id="bar">
+    <button class="nav" id="back" title="Back (Alt+Left)"><svg viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button>
+    <button class="nav" id="forward" title="Forward (Alt+Right)"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    <button class="nav" id="reload" title="Reload (Ctrl+R)"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/></svg></button>
+    <button class="nav" id="home" title="Home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 10v10h12V10"/></svg></button>
+    <input id="address" type="text" spellcheck="false" autocomplete="off"
+           placeholder="Search or enter address">
+    <button class="nav" id="shield" title="Ad and tracker blocker"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/></svg><span id="badge"></span></button>
+  </div>
+
+<script>
+  // Talk to the Rust side. Everything we send is a small JSON message.
+  const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
+
+  const tabsEl = document.getElementById('tabs');
+  const address = document.getElementById('address');
+  let state = { tabs: [] };
+
+  // Rust calls this whenever tabs change.
+  window.setState = (s) => { state = s; render(); };
+
+  // Rust calls this for Ctrl+L.
+  window.focusAddress = () => { address.focus(); address.select(); };
+
+  function label(t) {
+    if (t.title) return t.title;
+    try { return new URL(t.url).host || 'New Tab'; } catch (_) { return 'New Tab'; }
+  }
+
+  function render() {
+    // Page titles are untrusted input: always use textContent, never innerHTML.
+    const nodes = state.tabs.map((t) => {
+      const el = document.createElement('div');
+      el.className = 'tab' + (t.active ? ' active' : '') + (t.suspended ? ' suspended' : '');
+      el.title = t.suspended ? label(t) + ' (suspended to save memory)' : label(t);
+      el.addEventListener('mousedown', (e) => {
+        if (e.button === 1) { send({ cmd: 'close_tab', id: t.id }); }          // middle click closes
+        else if (e.button === 0) { send({ cmd: 'switch_tab', id: t.id }); }
+      });
+      const title = document.createElement('span');
+      title.className = 'title';
+      title.textContent = label(t);
+      const close = document.createElement('button');
+      close.className = 'close';
+      close.textContent = '×';
+      close.addEventListener('mousedown', (e) => e.stopPropagation());
+      close.addEventListener('click', () => send({ cmd: 'close_tab', id: t.id }));
+      el.append(title, close);
+      return el;
+    });
+    tabsEl.replaceChildren(...nodes);
+
+    const active = state.tabs.find((t) => t.active);
+
+    // Shield: highlighted when the blocker is on, badge shows blocked count.
+    const shield = document.getElementById('shield');
+    const n = active ? active.blocked : 0;
+    shield.classList.toggle('on', !!state.blocker);
+    shield.classList.toggle('has', !!state.blocker && n > 0);
+    document.getElementById('badge').textContent = n > 99 ? '99+' : String(n);
+    shield.title = state.blocker
+      ? 'Blocker on: ' + n + ' blocked on this page (click to turn off)'
+      : 'Blocker off (click to turn on)';
+
+    // Don't overwrite the address while the user is typing in it.
+    if (active && document.activeElement !== address) {
+      address.value = active.url === 'about:blank' ? '' : active.url;
+    }
+  }
+
+  document.getElementById('new').addEventListener('click', () => send({ cmd: 'new_tab' }));
+  document.getElementById('back').addEventListener('click', () => send({ cmd: 'back' }));
+  document.getElementById('forward').addEventListener('click', () => send({ cmd: 'forward' }));
+  document.getElementById('reload').addEventListener('click', () => send({ cmd: 'reload' }));
+  document.getElementById('home').addEventListener('click', () => send({ cmd: 'home' }));
+  document.getElementById('shield').addEventListener('click', () => send({ cmd: 'toggle_blocker' }));
+
+  // Clicking the address bar selects everything (like other browsers).
+  // The mouseup would normally undo the selection, so we swallow it once.
+  let justFocused = false;
+  address.addEventListener('focus', () => { address.select(); justFocused = true; });
+  address.addEventListener('mouseup', (e) => { if (justFocused) { e.preventDefault(); justFocused = false; } });
+  address.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      send({ cmd: 'navigate', input: address.value });
+      address.blur();
+    } else if (e.key === 'Escape') {
+      address.blur();
+      render();
+    }
+  });
+
+  // Keyboard shortcuts while the toolbar itself has focus
+  // (inside web pages, the same shortcuts are caught by a script Rust injects).
+  addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    let msg = null;
+    if (mod && key === 't') msg = { cmd: 'new_tab' };
+    else if (mod && key === 'w') msg = { cmd: 'close_tab_active' };
+    else if (mod && key === 'l') { e.preventDefault(); window.focusAddress(); return; }
+    else if (mod && key === 'r') msg = { cmd: 'reload' };
+    else if (e.altKey && e.key === 'ArrowLeft') msg = { cmd: 'back' };
+    else if (e.altKey && e.key === 'ArrowRight') msg = { cmd: 'forward' };
+    else if (e.ctrlKey && e.key === 'Tab') msg = { cmd: e.shiftKey ? 'prev_tab' : 'next_tab' };
+    if (msg) { e.preventDefault(); send(msg); }
+  });
+
+  // Tell Rust we're loaded so it can send the current tab list.
+  send({ cmd: 'ready' });
+</script>
+</body>
+</html>
