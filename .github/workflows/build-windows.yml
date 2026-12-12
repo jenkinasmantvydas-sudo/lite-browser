@@ -26,5 +26,5 @@ jobs:
         with:
           name: lite-browser-windows
           path: |
-            Output/lite-browser.exe
+            Output/lite-browser-setup.exe
             target/release/lite-browser.exe
