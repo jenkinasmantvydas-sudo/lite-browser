@@ -1,0 +1,30 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Build lite-browser.exe
+        run: cargo build --release
+
+      - name: Install the installer-maker (Inno Setup)
+        run: choco install innosetup -y --no-progress
+
+      - name: Make the installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Save the results so you can download them
+        uses: actions/upload-artifact@v4
+        with:
+          name: lite-browser-windows
+          path: |
+            Output/lite-browser.exe
+            target/release/lite-browser.exe
