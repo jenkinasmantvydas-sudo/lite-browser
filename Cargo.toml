@@ -1,0 +1,22 @@
+[package]
+name = "lite-browser"
+version = "0.1.0"
+edition = "2021"
+description = "A small, lightweight browser built on tao + wry"
+
+[dependencies]
+dirs = "7.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tao = "0.38.0"
+wry = "0.58.2"
+
+[profile.release]
+opt-level = "z"      # optimize for small binary size
+lto = true           # link-time optimization
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
