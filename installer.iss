@@ -8,6 +8,7 @@ AppPublisher=Lite Browser
 DefaultDirName={autopf}\Lite Browser
 DefaultGroupName=Lite Browser
 UninstallDisplayIcon={app}\lite-browser.exe
+SetupIconFile=assets\icon.ico
 OutputDir=Output
 OutputBaseFilename=lite-browser-setup
 Compression=lzma2

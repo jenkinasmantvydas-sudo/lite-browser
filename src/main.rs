@@ -2,20 +2,29 @@
 // window behind it). Debug builds keep the console so you can see error messages.
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
-//! lite-browser: a small, lightweight browser written in Rust.
+//! Lite Browser: a small, lightweight browser written in Rust.
 //!
 //! How it works (the big picture):
 //!
 //!   * `tao` creates the native window and runs the event loop.
 //!   * `wry` gives us "webviews": the operating system's own web engine
 //!     (WebView2 on Windows, WebKit on macOS and Linux) that renders pages.
-//!   * The window holds ONE small webview for the toolbar (tabs + address bar,
-//!     written in plain HTML/JS: see `ui.html`) and ONE webview per open tab.
+//!   * The window holds ONE small webview for the toolbar (tabs, address bar,
+//!     buttons: written in plain HTML/JS in `ui.html`) and ONE webview per tab.
 //!   * The toolbar talks to Rust by sending JSON messages ("IPC"), and Rust
 //!     talks back by running JavaScript in the toolbar.
+//!   * The browser's own pages (lite://history, lite://bookmarks, ...) are
+//!     generated in `pages.rs` and served through a custom `lite://` address.
 //!   * To save RAM, tabs you haven't looked at for a while are SUSPENDED:
 //!     their webview is destroyed (freeing its memory) and recreated from the
 //!     saved URL when you come back to them.
+//!
+//! Files:
+//!   main.rs      the window, tabs and all the wiring (this file)
+//!   store.rs     bookmarks, history, downloads, saved tab sets, settings
+//!   pages.rs     the lite:// pages
+//!   urls.rs      address helpers
+//!   blocker.rs   ad and tracker blocking
 //!
 //! Reading tips for Rust beginners:
 //!   * `enum` = "one of several possibilities". `match` = "handle each one".
@@ -24,23 +33,30 @@
 //!   * `&self` = a method that reads the struct, `&mut self` = one that changes it.
 
 mod blocker;
+mod pages;
+mod store;
+mod urls;
 
 use std::{
+    borrow::Cow,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 use blocker::Blocker;
 use serde::{Deserialize, Serialize};
+use store::{data_dir, SavedTab, Store};
 use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    window::{Window, WindowBuilder},
+    window::{Icon, Window, WindowBuilder},
 };
 use wry::{
     dpi::{LogicalPosition, LogicalSize},
+    http::{header::CONTENT_TYPE, Request, Response},
     NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
 };
 
@@ -52,11 +68,14 @@ use wry::{
 /// Must match the two rows in `ui.html` (40px + 44px).
 const TOOLBAR_HEIGHT: u32 = 84;
 
-/// Page opened for new tabs.
-const HOME_URL: &str = "https://duckduckgo.com";
+/// Extra toolbar row (the find bar) that slides in below the address bar.
+const EXTRA_ROW_HEIGHT: u32 = 40;
 
-/// Search engine used when you type something that isn't a web address.
-const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
+/// Width of the left sidebar (bookmarks, history, zoom ...) in logical pixels.
+const SIDEBAR_WIDTH: u32 = 232;
+
+/// The zoom levels the + and - buttons step through (1.0 = 100%).
+const ZOOM_STEPS: [f64; 13] = [0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
 /// A background tab is suspended after this many seconds without being viewed.
 /// Override with the environment variable LITE_SUSPEND_SECS (handy for testing).
@@ -73,6 +92,8 @@ enum UserEvent {
     Toolbar(ToolbarMsg),
     /// A message from a web page (only a tiny, safe set: see `TabMsg`).
     Tab(u32, TabMsg),
+    /// A message from one of OUR OWN pages (lite://history ...), which is allowed to do more.
+    Internal(u32, InternalMsg),
     /// The main page of a tab started or finished loading. (Iframes don't
     /// trigger this, so the address bar never shows an ad iframe's address.)
     PageLoad { id: u32, started: bool, url: String },
@@ -80,7 +101,13 @@ enum UserEvent {
     TitleChanged(u32, String),
     /// A page asked to open a link in a new window (target="_blank").
     OpenInNewTab(String),
-    /// Periodic timer used for suspending idle tabs and saving the session.
+    /// A download finished (or failed).
+    DownloadDone {
+        url: String,
+        path: Option<PathBuf>,
+        ok: bool,
+    },
+    /// Periodic timer used for suspending idle tabs and saving things.
     Tick,
 }
 
@@ -102,11 +129,23 @@ enum ToolbarMsg {
     Reload,
     Home,
     ToggleBlocker,
+    ToggleBookmark,
+    Open { page: String },
+    ToggleSidebar,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FindOpen,
+    FindClose,
+    /// Typed in the find box: search from the start of the match.
+    FindText { text: String },
+    /// Enter / Shift+Enter in the find box: next or previous match.
+    Find { text: String, forward: bool },
 }
 
 /// Messages a WEB PAGE may send. Web pages are untrusted, so this list is
-/// deliberately tiny: they can report their address and report keyboard
-/// shortcuts, and that's all. Anything else fails to parse and is ignored.
+/// deliberately tiny: they can report their address, keyboard shortcuts, and
+/// counts. Anything else fails to parse and is ignored.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum TabMsg {
@@ -114,6 +153,8 @@ enum TabMsg {
     Shortcut { action: Shortcut },
     /// "I stopped `n` requests to ad/tracker domains" (from blocker.js).
     Blocked { n: u32 },
+    /// "The find box's text appears `n` times on this page."
+    FindCount { n: u32 },
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +168,35 @@ enum Shortcut {
     Reload,
     Back,
     Forward,
+    Bookmark,
+    Find,
+    History,
+    Downloads,
+    Bookmarks,
+    Sidebar,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+}
+
+/// Messages our OWN pages may send. These are only accepted from addresses
+/// that come from the `lite://` handler (see `urls::trusted_page`); a normal
+/// web page that sends them is ignored.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum InternalMsg {
+    BookmarkRemove { id: u64 },
+    HistoryRemove { id: u64 },
+    HistoryClear,
+    DownloadShow { id: u64 },
+    DownloadRemove { id: u64 },
+    DownloadsClear,
+    SetSave { name: String },
+    SetOpen { id: u64, replace: bool },
+    SetDelete { id: u64 },
+    SetEngine { key: String },
+    SetCustomSearch { url: String },
+    ToggleBlocker,
 }
 
 /// JavaScript injected into the top frame of every page. It reports address
@@ -152,13 +222,54 @@ const TAB_INIT_SCRIPT: &str = r#"
     else if (mod && key === 'w') action = 'close_tab';
     else if (mod && key === 'l') action = 'focus_address';
     else if ((mod && key === 'r') || e.key === 'F5') action = 'reload';
+    else if (mod && !e.shiftKey && key === 'd') action = 'bookmark';
+    else if (mod && !e.shiftKey && key === 'f') action = 'find';
+    else if (mod && !e.shiftKey && key === 'h') action = 'history';
+    else if (mod && !e.shiftKey && key === 'j') action = 'downloads';
+    else if (mod && e.shiftKey && key === 'o') action = 'bookmarks';
+    else if (mod && !e.shiftKey && key === 'b') action = 'sidebar';
+    else if (mod && (e.key === '+' || e.key === '=')) action = 'zoom_in';
+    else if (mod && (e.key === '-' || e.key === '_')) action = 'zoom_out';
+    else if (mod && e.key === '0') action = 'zoom_reset';
     else if (e.altKey && e.key === 'ArrowLeft') action = 'back';
     else if (e.altKey && e.key === 'ArrowRight') action = 'forward';
     else if (e.ctrlKey && e.key === 'Tab') action = e.shiftKey ? 'prev_tab' : 'next_tab';
     if (action) { e.preventDefault(); send({ cmd: 'shortcut', action }); }
   }, true);
+
+  // Ctrl + mouse wheel zooms, like in other browsers.
+  addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    send({ cmd: 'shortcut', action: e.deltaY < 0 ? 'zoom_in' : 'zoom_out' });
+  }, { capture: true, passive: false });
 })();
 "#;
+
+/// Find-in-page. `__TEXT__` is replaced with the search text as a JS string.
+/// Selects the first match, then counts all matches and reports the count.
+const FIND_TEXT_SCRIPT: &str = r#"
+(() => {
+  const t = __TEXT__;
+  const s = getSelection();
+  if (s && s.rangeCount) s.collapseToStart();
+  if (t) window.find(t, false, false, true, false, true, false);
+  let n = 0;
+  if (t) {
+    const q = t.toLowerCase();
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode()) && n < 9999) {
+      const v = node.nodeValue.toLowerCase();
+      let i = -1;
+      while ((i = v.indexOf(q, i + 1)) !== -1 && n < 9999) n++;
+    }
+  }
+  try { window.ipc.postMessage(JSON.stringify({ cmd: 'find_count', n })); } catch (_) {}
+})();
+"#;
+
+const FIND_STEP_SCRIPT: &str = "window.find(__TEXT__, false, __BACK__, true, false, true, false);";
 
 // ---------------------------------------------------------------------------
 // Saved session (so your tabs come back next time)
@@ -168,21 +279,6 @@ const TAB_INIT_SCRIPT: &str = r#"
 struct Session {
     tabs: Vec<SavedTab>,
     active: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedTab {
-    url: String,
-    title: String,
-}
-
-/// Where we keep our files, e.g. ~/.config/lite-browser on Linux.
-fn data_dir() -> PathBuf {
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("lite-browser");
-    let _ = fs::create_dir_all(&dir);
-    dir
 }
 
 fn session_file() -> PathBuf {
@@ -196,84 +292,85 @@ fn load_session() -> Session {
         .unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------------
-// Saved settings
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize)]
-struct Settings {
-    /// Is the ad/tracker blocker on? (`default` = on, if the setting is missing)
-    #[serde(default = "default_true")]
-    blocker: bool,
+/// Lock the shared store. (If a panic ever poisoned the lock we still carry on.)
+fn lock(store: &Arc<Mutex<Store>>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn default_true() -> bool {
-    true
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { blocker: true }
-    }
-}
-
-fn settings_file() -> PathBuf {
-    data_dir().join("settings.json")
-}
-
-fn load_settings() -> Settings {
-    fs::read_to_string(settings_file())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-fn save_settings(settings: &Settings) {
-    if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(settings_file(), text);
-    }
+/// Accept the address a page reports, or ignore it if it isn't a normal page.
+fn accept_url(url: &str) -> Option<String> {
+    let url = urls::to_canonical(url);
+    (urls::is_web_url(&url) || url == "about:blank" || urls::internal_page(&url).is_some())
+        .then_some(url)
 }
 
 // ---------------------------------------------------------------------------
-// Turning what you type into a URL
+// Small system helpers
 // ---------------------------------------------------------------------------
 
-fn normalize_input(input: &str) -> String {
-    let s = input.trim();
-    if s.is_empty() {
-        return HOME_URL.to_string();
+/// If `path` already exists, pick "name (1).ext", "name (2).ext", ...
+fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
     }
-    if s.starts_with("http://") || s.starts_with("https://") || s == "about:blank" {
-        return s.to_string();
-    }
-    let is_local = s.starts_with("localhost") || s.starts_with("127.0.0.1");
-    let looks_like_address = !s.contains(' ') && (s.contains('.') || is_local);
-    if looks_like_address {
-        // Local servers usually don't have HTTPS.
-        let scheme = if is_local { "http" } else { "https" };
-        format!("{scheme}://{s}")
-    } else {
-        format!("{SEARCH_URL}{}", percent_encode(s))
-    }
-}
-
-/// Minimal URL-encoding so search text is safe inside a query string.
-fn percent_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+    for n in 1..1000 {
+        let name = match &ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = path.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
         }
     }
-    out
+    path
 }
 
-fn is_web_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+/// Show a file in the system file manager (it is only selected, never run).
+fn reveal(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let folder = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+    }
+}
+
+/// Serves our own pages (lite://history ...). Runs whenever a page asks for one.
+fn protocol_handler(
+    store: Arc<Mutex<Store>>,
+) -> impl Fn(wry::WebViewId, Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> + Send + Sync + 'static
+{
+    move |_id, request| {
+        let page = request.uri().path().trim_matches('/').to_string();
+        let html = pages::html(&page, &lock(&store));
+        match html {
+            Some(body) => Response::builder()
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .body(Cow::Owned(body.into_bytes()))
+                .unwrap_or_default(),
+            None => Response::builder()
+                .status(404)
+                .body(Cow::Borrowed(&b"Not found"[..]))
+                .unwrap_or_default(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,19 +428,28 @@ impl Host {
         (s.width, s.height)
     }
 
-    fn toolbar_bounds(&self) -> Rect {
+    fn toolbar_bounds(&self, toolbar_height: u32) -> Rect {
         let (w, _) = self.size();
         Rect {
             position: LogicalPosition::new(0, 0).into(),
-            size: LogicalSize::new(w, TOOLBAR_HEIGHT).into(),
+            size: LogicalSize::new(w, toolbar_height).into(),
         }
     }
 
-    fn content_bounds(&self) -> Rect {
+    /// The area for web pages: below the toolbar and right of the sidebar.
+    fn content_bounds(&self, toolbar_height: u32, left: u32) -> Rect {
         let (w, h) = self.size();
         Rect {
-            position: LogicalPosition::new(0, TOOLBAR_HEIGHT).into(),
-            size: LogicalSize::new(w, h.saturating_sub(TOOLBAR_HEIGHT)).into(),
+            position: LogicalPosition::new(left, toolbar_height).into(),
+            size: LogicalSize::new(w.saturating_sub(left), h.saturating_sub(toolbar_height)).into(),
+        }
+    }
+
+    fn sidebar_bounds(&self, toolbar_height: u32) -> Rect {
+        let (_, h) = self.size();
+        Rect {
+            position: LogicalPosition::new(0, toolbar_height).into(),
+            size: LogicalSize::new(SIDEBAR_WIDTH, h.saturating_sub(toolbar_height)).into(),
         }
     }
 }
@@ -354,6 +460,7 @@ impl Host {
 
 struct Tab {
     id: u32,
+    /// Always the short form: "https://..." or "lite://history".
     url: String,
     title: String,
     /// `Some` = loaded and using memory. `None` = suspended (just a URL + title).
@@ -362,6 +469,16 @@ struct Tab {
     last_active: Instant,
     /// How many ad/tracker requests were blocked on the current page.
     blocked: u32,
+    /// Page zoom, 1.0 = 100%.
+    zoom: f64,
+}
+
+/// Which extra row is open under the address bar.
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Extra {
+    None,
+    Find,
 }
 
 /// What we send to the toolbar so it can draw itself.
@@ -379,6 +496,12 @@ struct TabView<'a> {
 struct UiState<'a> {
     tabs: Vec<TabView<'a>>,
     blocker: bool,
+    bookmarked: bool,
+    extra: Extra,
+    find_count: Option<u32>,
+    sidebar: bool,
+    /// Zoom of the active tab in percent.
+    zoom: u32,
 }
 
 struct App {
@@ -386,55 +509,116 @@ struct App {
     /// Shared browser profile (cookies, logins, cache) stored on disk.
     web_context: WebContext,
     toolbar: WebView,
+    sidebar: WebView,
+    sidebar_open: bool,
     proxy: EventLoopProxy<UserEvent>,
     /// Shared (`Rc`) because every tab's navigation handler needs to use it too.
     blocker: Rc<Blocker>,
+    /// Bookmarks, history, settings ... Shared with the `lite://` page server.
+    store: Arc<Mutex<Store>>,
     tabs: Vec<Tab>,
     active: u32,
     next_id: u32,
     suspend_after: Duration,
     /// True when the session on disk is out of date.
     dirty: bool,
+    extra: Extra,
+    find_count: Option<u32>,
 }
 
 impl App {
     fn new(window: Window, proxy: EventLoopProxy<UserEvent>) -> wry::Result<Self> {
         let host = Host::new(window);
+        let store = Arc::new(Mutex::new(Store::load(data_dir())));
+        let blocker_on = lock(&store).settings.blocker;
+        let blocker = Rc::new(Blocker::load(&data_dir(), blocker_on));
         let mut web_context = WebContext::new(Some(data_dir().join("webdata")));
 
         let ipc_proxy = proxy.clone();
-        let toolbar = host.attach(
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_bounds(host.toolbar_bounds(TOOLBAR_HEIGHT))
+            .with_html(include_str!("ui.html"))
+            .with_ipc_handler(move |request| {
+                if let Ok(msg) = serde_json::from_str::<ToolbarMsg>(request.body()) {
+                    let _ = ipc_proxy.send_event(UserEvent::Toolbar(msg));
+                }
+            })
+            // Don't let files dropped on the toolbar navigate it away.
+            .with_drag_drop_handler(|_| true);
+
+        // On Linux, all webviews share one context, and a custom address like
+        // lite:// may only be registered ONCE per context. The toolbar is created
+        // first, so it does it for everyone. (Windows/macOS: see `spawn_webview`.)
+        #[cfg(target_os = "linux")]
+        let builder = builder.with_custom_protocol("lite".into(), protocol_handler(store.clone()));
+
+        let toolbar = host.attach(builder)?;
+
+        // The sidebar is its own small page on the left, hidden until opened.
+        let side_proxy = proxy.clone();
+        let sidebar = host.attach(
             WebViewBuilder::new_with_web_context(&mut web_context)
-                .with_bounds(host.toolbar_bounds())
-                .with_html(include_str!("ui.html"))
+                .with_bounds(host.sidebar_bounds(TOOLBAR_HEIGHT))
+                .with_html(include_str!("sidebar.html"))
                 .with_ipc_handler(move |request| {
                     if let Ok(msg) = serde_json::from_str::<ToolbarMsg>(request.body()) {
-                        let _ = ipc_proxy.send_event(UserEvent::Toolbar(msg));
+                        let _ = side_proxy.send_event(UserEvent::Toolbar(msg));
                     }
                 })
-                // Don't let files dropped on the toolbar navigate it away.
                 .with_drag_drop_handler(|_| true),
         )?;
+        let _ = sidebar.set_visible(false);
 
         let suspend_secs = std::env::var("LITE_SUSPEND_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_SUSPEND_SECS);
 
-        let blocker = Rc::new(Blocker::load(&data_dir(), load_settings().blocker));
-
         Ok(App {
             host,
             web_context,
             toolbar,
+            sidebar,
+            sidebar_open: false,
             proxy,
             blocker,
+            store,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
             suspend_after: Duration::from_secs(suspend_secs),
             dirty: false,
+            extra: Extra::None,
+            find_count: None,
         })
+    }
+
+    // ----- small helpers -------------------------------------------------------
+
+    /// Left edge of the page area (the sidebar pushes pages to the right).
+    fn left(&self) -> u32 {
+        if self.sidebar_open {
+            SIDEBAR_WIDTH
+        } else {
+            0
+        }
+    }
+
+    fn toolbar_height(&self) -> u32 {
+        match self.extra {
+            Extra::None => TOOLBAR_HEIGHT,
+            _ => TOOLBAR_HEIGHT + EXTRA_ROW_HEIGHT,
+        }
+    }
+
+    fn home_url(&self) -> String {
+        lock(&self.store).home_url()
+    }
+
+    /// Turn what you typed into an address, using your chosen search engine.
+    fn normalize(&self, input: &str) -> String {
+        let store = lock(&self.store);
+        urls::normalize_input(input, &store.home_url(), |q| store.search_url(q))
     }
 
     // ----- starting up ------------------------------------------------------
@@ -443,28 +627,21 @@ impl App {
     fn start(&mut self, urls_from_args: Vec<String>) {
         if !urls_from_args.is_empty() {
             for url in urls_from_args {
-                self.open_tab(normalize_input(&url));
+                let url = self.normalize(&url);
+                self.open_tab(url);
             }
             return;
         }
 
         let session = load_session();
         if session.tabs.is_empty() {
-            self.open_tab(HOME_URL.to_string());
+            let home = self.home_url();
+            self.open_tab(home);
             return;
         }
         // Restored tabs start out suspended: no RAM is used until you look at them.
         for saved in session.tabs {
-            let id = self.next_id;
-            self.next_id += 1;
-            self.tabs.push(Tab {
-                id,
-                url: saved.url,
-                title: saved.title,
-                webview: None,
-                last_active: Instant::now(),
-                blocked: 0,
-            });
+            self.add_suspended_tab(saved.url, saved.title);
         }
         let idx = session.active.min(self.tabs.len() - 1);
         let id = self.tabs[idx].id;
@@ -475,8 +652,9 @@ impl App {
 
     /// Create the actual web page view for a tab.
     fn spawn_webview(&mut self, id: u32, url: &str) -> wry::Result<WebView> {
-        let bounds = self.host.content_bounds();
-        let (p_ipc, p_nav, p_load, p_title, p_new) = (
+        let bounds = self.host.content_bounds(self.toolbar_height(), self.left());
+        let (p_ipc, p_nav, p_load, p_title, p_new, p_dl) = (
+            self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
@@ -487,12 +665,21 @@ impl App {
 
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
-            .with_url(url)
+            .with_url(urls::to_real(url))
             .with_initialization_script_for_main_only(TAB_INIT_SCRIPT, true)
-            .with_hotkeys_zoom(true)
             .with_back_forward_navigation_gestures(true)
             .with_ipc_handler(move |request| {
-                if let Ok(msg) = serde_json::from_str::<TabMsg>(request.body()) {
+                // Is this message from one of OUR pages? Only the real
+                // lite:// address proves it, a web page can't fake that.
+                let trusted = urls::trusted_page(&request.uri().to_string()).is_some();
+                let body = request.body();
+                if trusted {
+                    if let Ok(msg) = serde_json::from_str::<InternalMsg>(body) {
+                        let _ = p_ipc.send_event(UserEvent::Internal(id, msg));
+                        return;
+                    }
+                }
+                if let Ok(msg) = serde_json::from_str::<TabMsg>(body) {
                     let _ = p_ipc.send_event(UserEvent::Tab(id, msg));
                 }
             })
@@ -503,9 +690,12 @@ impl App {
                     let _ = p_nav.send_event(UserEvent::Tab(id, TabMsg::Blocked { n: 1 }));
                     return false;
                 }
-                // 2) Only allow normal web content. This stops pages from
-                //    opening file:// and other risky schemes.
-                is_web_url(&url) || url.starts_with("about:") || url.starts_with("blob:")
+                // 2) Only allow normal web content and our own pages. This
+                //    stops pages from opening file:// and other risky schemes.
+                urls::is_web_url(&url)
+                    || url.starts_with("about:")
+                    || url.starts_with("blob:")
+                    || urls::internal_page(&url).is_some()
             })
             .with_on_page_load_handler(move |event, url| {
                 // Main page only (never iframes): keeps the address bar honest.
@@ -521,12 +711,20 @@ impl App {
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(|_url, path| {
-                // Save downloads straight into the Downloads folder.
+                // Save downloads into the Downloads folder (never overwrite a file).
                 if let (Some(dir), Some(name)) = (dirs::download_dir(), path.file_name()) {
-                    *path = dir.join(name);
+                    let _ = fs::create_dir_all(&dir);
+                    *path = unique_path(dir.join(name));
                 }
                 true
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                let _ = p_dl.send_event(UserEvent::DownloadDone { url, path, ok });
             });
+
+        // Windows/macOS: every webview needs the lite:// handler itself.
+        #[cfg(not(target_os = "linux"))]
+        let builder = builder.with_custom_protocol("lite".into(), protocol_handler(self.store.clone()));
 
         // Add the ad/tracker blocking script (to every frame) when it's turned on.
         let builder = match self.blocker.script() {
@@ -543,6 +741,22 @@ impl App {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// Add a tab that isn't loaded yet (no memory used until you open it).
+    fn add_suspended_tab(&mut self, url: String, title: String) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            url,
+            title,
+            webview: None,
+            last_active: Instant::now(),
+            blocked: 0,
+            zoom: 1.0,
+        });
+        id
+    }
+
     fn open_tab(&mut self, url: String) {
         self.open_tab_with(url, true);
     }
@@ -551,16 +765,7 @@ impl App {
     /// when the address bar is about to take focus instead (focusing both in
     /// a row makes the page steal focus back and swallow your first keystroke).
     fn open_tab_with(&mut self, url: String, focus_page: bool) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            url,
-            title: String::new(),
-            webview: None, // show_tab will create it
-            last_active: Instant::now(),
-            blocked: 0,
-        });
+        let id = self.add_suspended_tab(url, String::new());
         self.show_tab(id, focus_page);
     }
 
@@ -587,7 +792,10 @@ impl App {
         if self.tabs[new_idx].webview.is_none() {
             let url = self.tabs[new_idx].url.clone();
             match self.spawn_webview(id, &url) {
-                Ok(webview) => self.tabs[new_idx].webview = Some(webview),
+                Ok(webview) => {
+                    let _ = webview.zoom(self.tabs[new_idx].zoom);
+                    self.tabs[new_idx].webview = Some(webview);
+                }
                 Err(err) => eprintln!("could not create tab: {err}"),
             }
         }
@@ -611,7 +819,8 @@ impl App {
         self.tabs.remove(idx);
 
         if self.tabs.is_empty() {
-            self.open_tab(HOME_URL.to_string());
+            let home = self.home_url();
+            self.open_tab(home);
         } else if id == self.active {
             let next = self.tabs[idx.min(self.tabs.len() - 1)].id;
             self.switch_tab(next);
@@ -632,12 +841,12 @@ impl App {
     }
 
     fn navigate(&mut self, input: &str) {
-        let url = normalize_input(input);
+        let url = self.normalize(input);
         let active = self.active;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active) {
             tab.url = url.clone();
             if let Some(webview) = &tab.webview {
-                let _ = webview.load_url(&url);
+                let _ = webview.load_url(&urls::to_real(&url));
                 let _ = webview.focus();
             }
         }
@@ -655,6 +864,170 @@ impl App {
     fn focus_address_bar(&self) {
         let _ = self.toolbar.focus();
         let _ = self.toolbar.evaluate_script("window.focusAddress && window.focusAddress()");
+    }
+
+    fn new_tab_and_focus_address(&mut self) {
+        // Start on a blank page: nothing is loading, so nothing can interrupt
+        // you while you start typing in the address bar.
+        self.open_tab_with("about:blank".to_string(), false);
+        self.focus_address_bar();
+    }
+
+    // ----- bookmarks, pages, saved tab sets ---------------------------------
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == self.active) else {
+            return;
+        };
+        if !urls::is_web_url(&tab.url) {
+            return; // only real web pages can be bookmarked
+        }
+        let (url, title) = (tab.url.clone(), tab.title.clone());
+        let title = if title.trim().is_empty() {
+            url.split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or(&url)
+                .to_string()
+        } else {
+            title
+        };
+        lock(&self.store).toggle_bookmark(&url, &title);
+        self.refresh_internal_pages();
+        self.push_state();
+    }
+
+    /// Open one of our pages (bookmarks, history, ...), reusing its tab if it's already open.
+    fn open_page(&mut self, page: &str) {
+        if !urls::PAGES.contains(&page) {
+            return;
+        }
+        let url = urls::canonical(page);
+        self.set_extra(Extra::None);
+        if let Some(id) = self.tabs.iter().find(|t| t.url == url).map(|t| t.id) {
+            self.switch_tab(id);
+            self.refresh_internal_pages();
+        } else {
+            self.open_tab(url);
+        }
+    }
+
+    /// Bring a saved set of tabs back. The tabs stay asleep until you click them.
+    fn open_set(&mut self, id: u64, replace: bool) {
+        let Some(set) = lock(&self.store).set_get(id).cloned() else {
+            return;
+        };
+        if set.tabs.is_empty() {
+            return;
+        }
+        if replace {
+            self.tabs.clear(); // dropping the tabs frees their pages
+        }
+        let mut first = None;
+        for tab in set.tabs {
+            let new_id = self.add_suspended_tab(tab.url, tab.title);
+            first.get_or_insert(new_id);
+        }
+        if let Some(id) = first {
+            self.show_tab(id, true);
+        }
+    }
+
+    /// Keep the facts shown on our pages (number of open tabs, blocker state) current.
+    fn sync_ui_info(&self) {
+        let mut store = lock(&self.store);
+        store.ui_tabs_open = self.tabs.iter().filter(|t| urls::is_web_url(&t.url)).count();
+        store.ui_blocker = self.blocker.enabled();
+    }
+
+    /// Send fresh data to every open lite:// page so it redraws.
+    fn refresh_internal_pages(&self) {
+        self.sync_ui_info();
+        for tab in &self.tabs {
+            let (Some(page), Some(webview)) = (urls::internal_page(&tab.url), &tab.webview) else {
+                continue;
+            };
+            let json = pages::data_json(page, &lock(&self.store));
+            if let Some(json) = json {
+                let _ = webview.evaluate_script(&format!("window.setData && window.setData({json})"));
+            }
+        }
+    }
+
+    // ----- find in page -------------------------------------------------------
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.layout();
+        self.push_state();
+    }
+
+    /// Change the active tab's zoom. `step`: +1 / -1, or 0 to reset to 100%.
+    fn zoom_step(&mut self, step: i32) {
+        let Some(idx) = self.index_of(self.active) else {
+            return;
+        };
+        let current = self.tabs[idx].zoom;
+        // Find where we are in the list of steps (nearest one), then move.
+        let nearest = ZOOM_STEPS
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - current).abs().total_cmp(&(b.1 - current).abs()))
+            .map_or(5, |(i, _)| i);
+        let target = if step == 0 {
+            1.0
+        } else {
+            let i = (nearest as i32 + step).clamp(0, ZOOM_STEPS.len() as i32 - 1);
+            ZOOM_STEPS[i as usize]
+        };
+        self.tabs[idx].zoom = target;
+        if let Some(webview) = &self.tabs[idx].webview {
+            let _ = webview.zoom(target);
+        }
+        self.push_state();
+    }
+
+    fn set_extra(&mut self, extra: Extra) {
+        let was_find = self.extra == Extra::Find;
+        self.extra = extra;
+        if extra != Extra::Find {
+            self.find_count = None;
+            if was_find {
+                // Remove the highlighted match and give the page its keyboard back.
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.evaluate_script("getSelection() && getSelection().removeAllRanges()");
+                    let _ = webview.focus();
+                }
+            }
+        }
+        self.layout();
+        self.push_state();
+        if extra == Extra::Find {
+            let _ = self.toolbar.focus();
+            let _ = self.toolbar.evaluate_script("window.focusFind && window.focusFind()");
+        }
+    }
+
+    fn find_text(&self, text: &str) {
+        let Some(webview) = self.active_webview() else {
+            return;
+        };
+        let literal = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = webview.evaluate_script(&FIND_TEXT_SCRIPT.replace("__TEXT__", &literal));
+    }
+
+    fn find_step(&self, text: &str, forward: bool) {
+        let Some(webview) = self.active_webview() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let literal = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+        let script = FIND_STEP_SCRIPT
+            .replace("__TEXT__", &literal)
+            .replace("__BACK__", if forward { "false" } else { "true" });
+        let _ = webview.evaluate_script(&script);
     }
 
     // ----- memory saving ----------------------------------------------------
@@ -681,6 +1054,14 @@ impl App {
 
     /// Send the current tab list to the toolbar so it can redraw.
     fn push_state(&mut self) {
+        self.sync_ui_info();
+        let bookmarked = {
+            let store = lock(&self.store);
+            self.tabs
+                .iter()
+                .find(|t| t.id == self.active)
+                .is_some_and(|t| store.is_bookmarked(&t.url))
+        };
         let state = UiState {
             tabs: self
                 .tabs
@@ -695,12 +1076,32 @@ impl App {
                 })
                 .collect(),
             blocker: self.blocker.enabled(),
+            bookmarked,
+            extra: self.extra,
+            find_count: self.find_count,
+            sidebar: self.sidebar_open,
+            zoom: self
+                .tabs
+                .iter()
+                .find(|t| t.id == self.active)
+                .map_or(100, |t| (t.zoom * 100.0).round() as u32),
         };
         if let Ok(json) = serde_json::to_string(&state) {
-            let _ = self
-                .toolbar
-                .evaluate_script(&format!("window.setState && window.setState({json})"));
+            let call = format!("window.setState && window.setState({json})");
+            let _ = self.toolbar.evaluate_script(&call);
+            let _ = self.sidebar.evaluate_script(&call);
         }
+        // Show the page title in the window title bar.
+        let title = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty());
+        self.host.window.set_title(&match title {
+            Some(t) => format!("{t} - Lite Browser"),
+            None => "Lite Browser".to_string(),
+        });
         self.dirty = true;
     }
 
@@ -723,10 +1124,13 @@ impl App {
     }
 
     fn layout(&self) {
-        let _ = self.toolbar.set_bounds(self.host.toolbar_bounds());
+        let toolbar_height = self.toolbar_height();
+        let _ = self.toolbar.set_bounds(self.host.toolbar_bounds(toolbar_height));
+        let _ = self.sidebar.set_bounds(self.host.sidebar_bounds(toolbar_height));
+        let _ = self.sidebar.set_visible(self.sidebar_open);
         for tab in &self.tabs {
             if let Some(webview) = &tab.webview {
-                let _ = webview.set_bounds(self.host.content_bounds());
+                let _ = webview.set_bounds(self.host.content_bounds(toolbar_height, self.left()));
             }
         }
     }
@@ -737,30 +1141,56 @@ impl App {
         match event {
             UserEvent::Toolbar(msg) => self.on_toolbar(msg),
             UserEvent::Tab(id, msg) => self.on_tab_msg(id, msg),
+            UserEvent::Internal(id, msg) => self.on_internal(id, msg),
             UserEvent::PageLoad { id, started, url } => {
+                let Some(accepted) = accept_url(&url) else {
+                    return;
+                };
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    if is_web_url(&url) || url == "about:blank" {
-                        tab.url = url;
-                    }
+                    tab.url = accepted.clone();
                     if started {
                         tab.blocked = 0; // new page, fresh counter
+                    } else if urls::is_web_url(&accepted) {
+                        lock(&self.store).history_visit(&accepted, &tab.title);
                     }
                     self.push_state();
                 }
             }
             UserEvent::TitleChanged(id, title) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.title = title;
+                    tab.title = title.clone();
+                    if urls::is_web_url(&tab.url) {
+                        lock(&self.store).history_retitle(&tab.url, &title);
+                    }
                     self.push_state();
                 }
             }
             UserEvent::OpenInNewTab(url) => {
-                if is_web_url(&url) {
+                if urls::is_web_url(&url) {
                     self.open_tab(url);
                 }
             }
+            UserEvent::DownloadDone { url, path, ok } => {
+                let (name, full) = match &path {
+                    Some(p) => (
+                        p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                        p.display().to_string(),
+                    ),
+                    None => (None, String::new()),
+                };
+                let name = name.unwrap_or_else(|| {
+                    url.rsplit('/')
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("download")
+                        .to_string()
+                });
+                lock(&self.store).download_add(&name, &full, &url, ok);
+                self.refresh_internal_pages();
+            }
             UserEvent::Tick => {
                 self.suspend_idle_tabs();
+                lock(&self.store).flush();
                 if self.dirty {
                     self.save_session();
                 }
@@ -781,8 +1211,21 @@ impl App {
             ToolbarMsg::Back => self.go_back(),
             ToolbarMsg::Forward => self.go_forward(),
             ToolbarMsg::Reload => self.reload(),
-            ToolbarMsg::Home => self.navigate(HOME_URL),
+            ToolbarMsg::Home => {
+                let home = self.home_url();
+                self.navigate(&home);
+            }
             ToolbarMsg::ToggleBlocker => self.toggle_blocker(),
+            ToolbarMsg::ToggleBookmark => self.toggle_bookmark(),
+            ToolbarMsg::Open { page } => self.open_page(&page),
+            ToolbarMsg::ToggleSidebar => self.toggle_sidebar(),
+            ToolbarMsg::ZoomIn => self.zoom_step(1),
+            ToolbarMsg::ZoomOut => self.zoom_step(-1),
+            ToolbarMsg::ZoomReset => self.zoom_step(0),
+            ToolbarMsg::FindOpen => self.set_extra(Extra::Find),
+            ToolbarMsg::FindClose => self.set_extra(Extra::None),
+            ToolbarMsg::FindText { text } => self.find_text(&text),
+            ToolbarMsg::Find { text, forward } => self.find_step(&text, forward),
         }
     }
 
@@ -792,12 +1235,58 @@ impl App {
     fn toggle_blocker(&mut self) {
         let on = !self.blocker.enabled();
         self.blocker.set_enabled(on);
-        save_settings(&Settings { blocker: on });
+        {
+            let mut store = lock(&self.store);
+            store.settings.blocker = on;
+            store.save_settings();
+        }
         for tab in &mut self.tabs {
             tab.webview = None;
             tab.blocked = 0;
         }
         self.show_tab(self.active, true);
+    }
+
+    fn on_internal(&mut self, _tab_id: u32, msg: InternalMsg) {
+        match msg {
+            InternalMsg::BookmarkRemove { id } => lock(&self.store).bookmark_remove(id),
+            InternalMsg::HistoryRemove { id } => lock(&self.store).history_remove(id),
+            InternalMsg::HistoryClear => lock(&self.store).history_clear(),
+            InternalMsg::DownloadShow { id } => {
+                // The page only names a download; WE look up the real path.
+                let path = lock(&self.store).download_path(id);
+                if let Some(path) = path {
+                    reveal(&path);
+                }
+            }
+            InternalMsg::DownloadRemove { id } => lock(&self.store).download_remove(id),
+            InternalMsg::DownloadsClear => lock(&self.store).downloads_clear(),
+            InternalMsg::SetSave { name } => {
+                let tabs: Vec<SavedTab> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| urls::is_web_url(&t.url))
+                    .map(|t| SavedTab {
+                        url: t.url.clone(),
+                        title: t.title.clone(),
+                    })
+                    .collect();
+                lock(&self.store).set_save(&name, tabs);
+            }
+            InternalMsg::SetOpen { id, replace } => {
+                self.open_set(id, replace);
+                self.refresh_internal_pages();
+                return;
+            }
+            InternalMsg::SetDelete { id } => lock(&self.store).set_delete(id),
+            InternalMsg::SetEngine { key } => lock(&self.store).set_engine(&key),
+            InternalMsg::SetCustomSearch { url } => lock(&self.store).set_custom_search(&url),
+            InternalMsg::ToggleBlocker => {
+                self.toggle_blocker();
+                return;
+            }
+        }
+        self.refresh_internal_pages();
     }
 
     fn on_tab_msg(&mut self, id: u32, msg: TabMsg) {
@@ -807,9 +1296,9 @@ impl App {
         }
         match msg {
             TabMsg::Url { url } => {
-                if is_web_url(&url) {
+                if let Some(accepted) = accept_url(&url) {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.url = url;
+                        tab.url = accepted;
                         self.push_state();
                     }
                 }
@@ -818,6 +1307,12 @@ impl App {
                 // A page could lie about this, so keep it within reason.
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.blocked = tab.blocked.saturating_add(n.min(1000));
+                    self.push_state();
+                }
+            }
+            TabMsg::FindCount { n } => {
+                if self.extra == Extra::Find {
+                    self.find_count = Some(n.min(9999));
                     self.push_state();
                 }
             }
@@ -830,15 +1325,17 @@ impl App {
                 Shortcut::Reload => self.reload(),
                 Shortcut::Back => self.go_back(),
                 Shortcut::Forward => self.go_forward(),
+                Shortcut::Bookmark => self.toggle_bookmark(),
+                Shortcut::Find => self.set_extra(Extra::Find),
+                Shortcut::History => self.open_page("history"),
+                Shortcut::Downloads => self.open_page("downloads"),
+                Shortcut::Bookmarks => self.open_page("bookmarks"),
+                Shortcut::Sidebar => self.toggle_sidebar(),
+                Shortcut::ZoomIn => self.zoom_step(1),
+                Shortcut::ZoomOut => self.zoom_step(-1),
+                Shortcut::ZoomReset => self.zoom_step(0),
             },
         }
-    }
-
-    fn new_tab_and_focus_address(&mut self) {
-        // Start on a blank page: nothing is loading, so nothing can interrupt
-        // you while you start typing in the address bar.
-        self.open_tab_with("about:blank".to_string(), false);
-        self.focus_address_bar();
     }
 
     fn go_back(&self) {
@@ -864,6 +1361,11 @@ impl App {
 // main: set everything up and run forever
 // ---------------------------------------------------------------------------
 
+/// The window icon (64x64 raw RGBA pixels, made from assets/logo.svg).
+fn window_icon() -> Option<Icon> {
+    Icon::from_rgba(include_bytes!("../assets/icon_64.rgba").to_vec(), 64, 64).ok()
+}
+
 fn main() -> wry::Result<()> {
     // The event loop is the heart of any GUI app: it waits for things to
     // happen (clicks, resizes, our own messages) and hands them to us.
@@ -871,7 +1373,8 @@ fn main() -> wry::Result<()> {
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("lite-browser")
+        .with_title("Lite Browser")
+        .with_window_icon(window_icon())
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
         .build(&event_loop)
         .expect("could not create the window");
@@ -901,6 +1404,7 @@ fn main() -> wry::Result<()> {
                 ..
             } => {
                 app.save_session();
+                lock(&app.store).flush();
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}

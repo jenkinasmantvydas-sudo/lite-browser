@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#3b82f6"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <!-- A feather drawn upright, then tilted. -->
+  <g transform="translate(128 128) rotate(40) scale(1.12) translate(-128 -128)">
+    <!-- body -->
+    <path d="M128 26 C176 56 184 122 128 190 C72 122 80 56 128 26 Z" fill="#ffffff"/>
+    <!-- quill sticking out the bottom -->
+    <path d="M128 176 L128 232" stroke="#ffffff" stroke-width="9" stroke-linecap="round"/>
+    <!-- central rib and barbs, cut out of the body in the background colour -->
+    <g stroke="#35aad6" stroke-width="6" stroke-linecap="round" fill="none">
+      <path d="M128 50 L128 172"/>
+      <path d="M128 98 L106 68"/><path d="M128 98 L150 68"/>
+      <path d="M128 128 L104 98"/><path d="M128 128 L152 98"/>
+      <path d="M128 158 L108 130"/><path d="M128 158 L148 130"/>
+    </g>
+  </g>
+</svg>
