@@ -6,7 +6,12 @@
 //!      requests to those domains.
 //!   3. A check in Rust that stops navigations to those domains.
 
-use std::{cell::Cell, collections::HashSet, fs, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    fs,
+    path::Path,
+};
 
 const DEFAULT_LIST: &str = include_str!("blocklist_default.txt");
 const SCRIPT_TEMPLATE: &str = include_str!("blocker.js");
@@ -27,6 +32,10 @@ pub struct Blocker {
     /// `Cell` lets us flip this on and off even though the blocker is shared.
     enabled: Cell<bool>,
     domains: HashSet<String>,
+    /// Sites where the user switched the blocker off.
+    exempt: RefCell<HashSet<String>>,
+    /// The site the active tab is on (only for the Rust-side navigation check).
+    current: RefCell<String>,
 }
 
 impl Blocker {
@@ -52,7 +61,18 @@ impl Blocker {
         Blocker {
             enabled: Cell::new(enabled),
             domains,
+            exempt: RefCell::new(HashSet::new()),
+            current: RefCell::new(String::new()),
         }
+    }
+
+    pub fn set_exempt(&self, hosts: &[String]) {
+        *self.exempt.borrow_mut() = hosts.iter().cloned().collect();
+    }
+
+    /// Tell the blocker which site is on screen.
+    pub fn set_current(&self, url: &str) {
+        *self.current.borrow_mut() = host_of(url).unwrap_or("").to_ascii_lowercase();
     }
 
     pub fn enabled(&self) -> bool {
@@ -78,7 +98,9 @@ impl Blocker {
     }
 
     pub fn url_blocked(&self, url: &str) -> bool {
-        self.enabled.get() && host_of(url).is_some_and(|host| self.host_blocked(host))
+        self.enabled.get()
+            && !self.exempt.borrow().contains(&*self.current.borrow())
+            && host_of(url).is_some_and(|host| self.host_blocked(host))
     }
 
     /// The JavaScript to inject into pages, or `None` when blocking is off.
@@ -88,7 +110,9 @@ impl Blocker {
         }
         let list: Vec<&str> = self.domains.iter().map(String::as_str).collect();
         let json = serde_json::to_string(&list).ok()?;
-        Some(SCRIPT_TEMPLATE.replace("__DOMAINS__", &json))
+        let exempt: Vec<String> = self.exempt.borrow().iter().cloned().collect();
+        let exempt = serde_json::to_string(&exempt).ok()?;
+        Some(SCRIPT_TEMPLATE.replace("__DOMAINS__", &json).replace("__EXEMPT__", &exempt))
     }
 }
 
@@ -110,7 +134,7 @@ fn parse_line(line: &str) -> Option<String> {
 }
 
 /// Extract the host name from a URL: "https://user@a.b.com:8080/x?y" -> "a.b.com".
-fn host_of(url: &str) -> Option<&str> {
+pub fn host_of(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?;

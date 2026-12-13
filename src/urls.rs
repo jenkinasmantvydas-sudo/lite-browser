@@ -52,6 +52,74 @@ pub fn to_real(url: &str) -> String {
     }
 }
 
+/// Parameters that only exist to follow you around. (`blocker`-style list; the
+/// link-cleaning script in main.rs uses the same names, keep them in sync.)
+const TRACKING_PARAMS: [&str; 16] = [
+    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "igshid", "mc_eid",
+    "mc_cid", "_ga", "_gl", "twclid", "ttclid", "li_fat_id", "vero_id",
+];
+
+fn is_tracking_param(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("utm_") || TRACKING_PARAMS.contains(&name.as_str())
+}
+
+/// Remove tracking parameters. Returns `None` when there was nothing to remove.
+pub fn strip_tracking(url: &str) -> Option<String> {
+    if !is_web_url(url) {
+        return None;
+    }
+    let (before_hash, hash) = match url.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (url, None),
+    };
+    let (base, query) = before_hash.split_once('?')?;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && !is_tracking_param(p.split('=').next().unwrap_or("")))
+        .collect();
+    if kept.len() == query.split('&').filter(|p| !p.is_empty()).count() {
+        return None;
+    }
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(h) = hash {
+        out.push('#');
+        out.push_str(h);
+    }
+    Some(out)
+}
+
+/// Hosts that normally have no HTTPS (your own computer, home network).
+fn is_local_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || !host.contains('.') {
+        return true;
+    }
+    let parts: Vec<u32> = host.split('.').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() == 4 {
+        return parts[0] == 10
+            || parts[0] == 127
+            || (parts[0] == 192 && parts[1] == 168)
+            || (parts[0] == 172 && (16..=31).contains(&parts[1]));
+    }
+    false
+}
+
+/// "http://example.com/x" -> "https://example.com/x" (never for local addresses).
+pub fn upgrade_https(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    if is_local_host(host) || authority.contains(':') {
+        return None; // a custom port almost never speaks HTTPS
+    }
+    Some(format!("https://{rest}"))
+}
+
 pub fn is_web_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -137,5 +205,27 @@ mod tests {
         assert_eq!(trusted_page("https://evil.example/history"), None);
         assert_eq!(trusted_page("lite://localhostevil/history"), None);
         assert_eq!(trusted_page("http://lite.localhost.evil.com/history"), None);
+    }
+
+    #[test]
+    fn tracking_parameters_are_removed() {
+        assert_eq!(
+            strip_tracking("https://a.com/p?id=7&utm_source=x&fbclid=abc#top").as_deref(),
+            Some("https://a.com/p?id=7#top")
+        );
+        assert_eq!(strip_tracking("https://a.com/p?utm_medium=x").as_deref(), Some("https://a.com/p"));
+        assert_eq!(strip_tracking("https://a.com/p?id=7&q=utm_source"), None);
+        assert_eq!(strip_tracking("https://a.com/p"), None);
+        assert_eq!(strip_tracking("lite://history"), None);
+    }
+
+    #[test]
+    fn http_is_upgraded_except_for_local_addresses() {
+        assert_eq!(upgrade_https("http://example.com/a?b=1").as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(upgrade_https("https://example.com"), None);
+        assert_eq!(upgrade_https("http://localhost:8000/x"), None);
+        assert_eq!(upgrade_https("http://192.168.1.5/router"), None);
+        assert_eq!(upgrade_https("http://nas/files"), None);
+        assert_eq!(upgrade_https("http://example.com:8080/"), None);
     }
 }

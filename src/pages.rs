@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 
-use crate::store::{Store, ENGINES};
+use crate::store::{Store, ACCENTS, ENGINES};
 
 pub fn title(page: &str) -> &'static str {
     match page {
@@ -36,6 +36,12 @@ pub fn data_json(page: &str, store: &Store) -> Option<String> {
             "engines": ENGINES.iter().map(|e| json!({"key": e.key, "name": e.name})).collect::<Vec<_>>(),
             "blocker": store.ui_blocker,
             "dir": store.dir_display(),
+            "theme": store.settings.theme,
+            "accent": store.settings.accent,
+            "accents": ACCENTS.iter().map(|a| json!({"key": a.0, "dark": a.1, "light": a.2})).collect::<Vec<_>>(),
+            "strip_tracking": store.settings.strip_tracking,
+            "https_upgrade": store.settings.https_upgrade,
+            "shield_off": store.settings.shield_off,
         }),
         _ => return None,
     };
@@ -60,8 +66,13 @@ pub fn html(page: &str, store: &Store) -> Option<String> {
         _ => return None,
     };
     // The data goes in LAST so text inside it can never be mistaken for a placeholder.
+    let theme: Value = serde_json::from_str(&store.theme_json()).unwrap_or_default();
+    let field = |k: &str| theme[k].as_str().unwrap_or("").to_string();
     Some(
         SHELL
+            .replace("__THEME__", &field("theme"))
+            .replace("__AD__", &field("ad"))
+            .replace("__AL__", &field("al"))
             .replace("__TITLE__", title(page))
             .replace("__CSS__", CSS)
             .replace("__PRELUDE__", PRELUDE)
@@ -71,7 +82,7 @@ pub fn html(page: &str, store: &Store) -> Option<String> {
 }
 
 const SHELL: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en" data-theme="__THEME__" style="--accent-d:__AD__;--accent-l:__AL__"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
@@ -84,7 +95,9 @@ render();
 </script></body></html>"#;
 
 const CSS: &str = r#"
-:root{color-scheme:dark;--bg:#1b1c20;--card:#25272c;--hover:#2d3036;--fg:#e8eaed;--muted:#9aa0a6;--accent:#8ab4f8;--danger:#f28b82;--line:#33363d}
+:root{color-scheme:dark;--bg:#1b1c20;--card:#25272c;--hover:#2d3036;--fg:#e8eaed;--muted:#9aa0a6;--accent:var(--accent-d,#8ab4f8);--on-accent:#111;--danger:#f28b82;--line:#33363d}
+:root[data-theme=light]{color-scheme:light;--bg:#f6f7f9;--card:#fff;--hover:#eceef2;--fg:#1f2328;--muted:#5f6670;--accent:var(--accent-l,#1a5fd0);--on-accent:#fff;--danger:#c62828;--line:#dcdfe5}
+@media (prefers-color-scheme:light){:root[data-theme=system]{color-scheme:light;--bg:#f6f7f9;--card:#fff;--hover:#eceef2;--fg:#1f2328;--muted:#5f6670;--accent:var(--accent-l,#1a5fd0);--on-accent:#fff;--danger:#c62828;--line:#dcdfe5}}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:860px;margin:0 auto;padding:28px 20px 60px}
@@ -104,7 +117,13 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .btn{border:1px solid var(--line);background:var(--card);color:var(--fg);padding:7px 12px;border-radius:8px;font:inherit;cursor:pointer;white-space:nowrap}
 .btn:hover:not(:disabled){background:var(--hover)}
 .btn:disabled{opacity:.45;cursor:default}
-.btn.primary{background:var(--accent);color:#102040;border-color:transparent}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.swatches{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+.swatch{width:30px;height:30px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0;outline-offset:2px}
+.swatch.on{border-color:var(--fg)}
+.toggle{display:flex;align-items:center;gap:10px;padding:7px 2px;cursor:pointer}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:4px 6px 4px 12px;border-radius:14px;background:var(--hover);font-size:13px}
 .btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
 .btn.ghost:hover{color:var(--fg)}
 .btn.danger{color:var(--danger)}
@@ -151,6 +170,13 @@ function twoStep(btn, action) {
   });
   return btn;
 }
+// Theme: applied from the start (see <html>) and whenever Rust sends a change.
+window.applyTheme = (t) => {
+  const r = document.documentElement;
+  r.dataset.theme = t.theme;
+  r.style.setProperty('--accent-d', t.ad);
+  r.style.setProperty('--accent-l', t.al);
+};
 let DATA = __DATA__;
 let built = false;
 window.setData = (d) => { DATA = d; render(); };
@@ -274,12 +300,28 @@ function build() {
         el('span', {}, 'Custom'), custom, el('button', { class: 'btn', onclick: saveCustom }, 'Use')),
       el('div', { class: 'err', id: 'err' }),
       el('p', { class: 'note' }, 'Used when you type words in the address bar, and for the Home button.')),
+    el('h2', {}, 'Appearance'),
+    el('div', { class: 'card' },
+      el('div', { id: 'themes' }),
+      el('div', { class: 'swatches', id: 'swatches' }),
+      el('p', { class: 'note' }, 'Accent colour is used for links, buttons and highlights.')),
+    el('h2', {}, 'Privacy'),
+    el('div', { class: 'card' },
+      el('div', { id: 'privacy' }),
+      el('p', { class: 'note' }, 'Changing these reloads your open pages.')),
     el('h2', {}, 'Ad and tracker blocker'),
     el('div', { class: 'card' },
       el('div', { class: 'bar', style: 'margin:0' },
         el('div', { id: 'blk', style: 'flex:1' }),
         el('button', { class: 'btn', onclick: () => send({ cmd: 'toggle_blocker' }) }, 'Turn on / off')),
-      el('p', { class: 'note' }, 'Turning it on or off reloads your open pages.')),
+      el('p', { class: 'note' }, 'Turning it on or off reloads your open pages.'),
+      el('div', { id: 'sites' })),
+    el('h2', {}, 'Clear data'),
+    el('div', { class: 'card' },
+      el('div', { class: 'bar', style: 'margin:0;flex-wrap:wrap' },
+        twoStep(el('button', { class: 'btn danger' }, 'Clear history'), () => send({ cmd: 'history_clear' })),
+        twoStep(el('button', { class: 'btn danger' }, 'Clear cookies, logins and cache'), () => send({ cmd: 'clear_site_data' }))),
+      el('p', { class: 'note' }, 'Clearing cookies signs you out of websites. Bookmarks and downloads are kept.')),
     el('h2', {}, 'Your data'),
     el('div', { class: 'card' },
       el('div', { id: 'dir' }),
@@ -295,6 +337,22 @@ function update() {
   $('customRadio').checked = DATA.engine === 'custom';
   if (document.activeElement !== $('custom')) $('custom').value = DATA.custom;
   $('blk').textContent = DATA.blocker ? 'Blocker is ON' : 'Blocker is OFF';
+  $('themes').replaceChildren(...[['dark', 'Dark'], ['light', 'Light'], ['system', 'Same as my computer']].map(([k, name]) =>
+    el('label', { class: 'choice' },
+      el('input', { type: 'radio', name: 'theme', checked: DATA.theme === k ? 'checked' : null, onchange: () => send({ cmd: 'set_theme', value: k }) }),
+      el('span', {}, name))));
+  $('swatches').replaceChildren(...DATA.accents.map((a) =>
+    el('button', { class: 'swatch' + (DATA.accent === a.key ? ' on' : ''), title: a.key, style: 'background:' + a.dark, onclick: () => send({ cmd: 'set_accent', value: a.key }) })));
+  const toggle = (key, label, note) => el('label', { class: 'toggle' },
+    el('input', { type: 'checkbox', checked: DATA[key] ? 'checked' : null, onchange: (e) => send({ cmd: 'set_privacy', key, on: e.target.checked }) }),
+    el('span', {}, label, el('div', { class: 'sub' }, note)));
+  $('privacy').replaceChildren(
+    toggle('strip_tracking', 'Remove tracking from links', 'Strips utm_*, fbclid, gclid and similar from addresses you open.'),
+    toggle('https_upgrade', 'Open http:// links as https://', 'Turn this off if a site only works without HTTPS. Local addresses are never changed.'));
+  $('sites').replaceChildren(...(DATA.shield_off.length ? [
+    el('p', { class: 'note' }, 'Sites where the blocker is switched off:'),
+    el('div', { class: 'chips' }, ...DATA.shield_off.map((h) =>
+      el('span', { class: 'chip' }, h, el('button', { class: 'btn ghost', style: 'padding:2px 8px', title: 'Turn the blocker back on for this site', onclick: () => send({ cmd: 'shield_remove', host: h }) }, '×'))))] : []));
   $('dir').textContent = DATA.dir;
 }
 "#;

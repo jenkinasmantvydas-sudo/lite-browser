@@ -97,6 +97,43 @@ pub struct Settings {
     pub engine: String,
     #[serde(default)]
     pub custom_search: String,
+    /// "dark", "light" or "system".
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Key of an entry in `ACCENTS`.
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    /// Remove tracking parameters (utm_*, fbclid ...) from links you open.
+    #[serde(default = "yes")]
+    pub strip_tracking: bool,
+    /// Open http:// links as https://.
+    #[serde(default = "yes")]
+    pub https_upgrade: bool,
+    /// Sites where the blocker is switched off.
+    #[serde(default)]
+    pub shield_off: Vec<String>,
+}
+
+pub const THEMES: [&str; 3] = ["dark", "light", "system"];
+
+/// (key, colour on dark backgrounds, colour on light backgrounds)
+pub const ACCENTS: [(&str, &str, &str); 8] = [
+    ("blue", "#8ab4f8", "#1a5fd0"),
+    ("teal", "#5eead4", "#0f766e"),
+    ("green", "#86efac", "#15803d"),
+    ("yellow", "#fde047", "#a16207"),
+    ("orange", "#fdba74", "#c2410c"),
+    ("pink", "#f9a8d4", "#be185d"),
+    ("purple", "#c4b5fd", "#6d28d9"),
+    ("red", "#fca5a5", "#b91c1c"),
+];
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_accent() -> String {
+    "blue".to_string()
 }
 
 fn yes() -> bool {
@@ -113,8 +150,22 @@ impl Default for Settings {
             blocker: true,
             engine: default_engine(),
             custom_search: String::new(),
+            theme: default_theme(),
+            accent: default_accent(),
+            strip_tracking: true,
+            https_upgrade: true,
+            shield_off: Vec::new(),
         }
     }
+}
+
+/// One address-bar suggestion.
+#[derive(Serialize, Clone, Debug)]
+pub struct Suggestion {
+    pub title: String,
+    pub url: String,
+    /// "bookmark" or "history"
+    pub kind: &'static str,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -293,6 +344,102 @@ impl Store {
             self.settings.engine = key.to_string();
             self.save_settings();
         }
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        if THEMES.contains(&theme) {
+            self.settings.theme = theme.to_string();
+            self.save_settings();
+        }
+    }
+
+    pub fn set_accent(&mut self, key: &str) {
+        if ACCENTS.iter().any(|a| a.0 == key) {
+            self.settings.accent = key.to_string();
+            self.save_settings();
+        }
+    }
+
+    /// The theme as the small JSON object the pages apply to themselves.
+    pub fn theme_json(&self) -> String {
+        let (_, dark, light) = ACCENTS
+            .iter()
+            .find(|a| a.0 == self.settings.accent)
+            .copied()
+            .unwrap_or(ACCENTS[0]);
+        serde_json::json!({
+            "theme": self.settings.theme,
+            "accent": self.settings.accent,
+            "ad": dark,
+            "al": light,
+        })
+        .to_string()
+    }
+
+    pub fn set_privacy(&mut self, key: &str, on: bool) {
+        match key {
+            "strip_tracking" => self.settings.strip_tracking = on,
+            "https_upgrade" => self.settings.https_upgrade = on,
+            _ => return,
+        }
+        self.save_settings();
+    }
+
+    pub fn shield_is_off(&self, host: &str) -> bool {
+        self.settings.shield_off.iter().any(|h| h == host)
+    }
+
+    /// Switch the blocker off/on for one site. Returns the new list.
+    pub fn set_shield_off(&mut self, host: &str, off: bool) {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 {
+            return;
+        }
+        self.settings.shield_off.retain(|h| *h != host);
+        if off {
+            self.settings.shield_off.push(host);
+            self.settings.shield_off.sort();
+            self.settings.shield_off.truncate(500);
+        }
+        self.save_settings();
+    }
+
+    /// Up to `limit` address-bar suggestions: bookmarks first, then recent history.
+    pub fn suggest(&self, query: &str, limit: usize) -> Vec<Suggestion> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<(u32, Suggestion)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut consider = |title: &str, url: &str, kind: &'static str, base: u32| {
+            let (lt, lu) = (title.to_lowercase(), url.to_lowercase());
+            if !lt.contains(&q) && !lu.contains(&q) {
+                return;
+            }
+            if !seen.insert(url.to_string()) {
+                return;
+            }
+            let bare = lu.split_once("://").map_or(lu.as_str(), |x| x.1);
+            let bare = bare.strip_prefix("www.").unwrap_or(bare);
+            let mut score = base;
+            if bare.starts_with(&q) {
+                score += 3;
+            }
+            if lt.starts_with(&q) {
+                score += 1;
+            }
+            found.push((score, Suggestion { title: title.to_string(), url: url.to_string(), kind }));
+        };
+        for b in self.bookmarks.iter().rev() {
+            consider(&b.title, &b.url, "bookmark", 2);
+        }
+        for h in self.history.iter().rev() {
+            consider(&h.title, &h.url, "history", 0);
+        }
+        // Stable sort: equal scores keep the newest first.
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().take(limit).map(|x| x.1).collect()
     }
 
     pub fn set_custom_search(&mut self, url: &str) {
@@ -579,5 +726,39 @@ mod tests {
         assert_eq!(s.set_get(id).unwrap().tabs.len(), 2);
         s.set_delete(id);
         assert!(s.set_get(id).is_none());
+    }
+
+    #[test]
+    fn suggestions_prefer_bookmarks_and_address_starts() {
+        let mut s = Store::in_memory();
+        s.history_visit("https://news.example.com/story", "Story about rust");
+        s.history_visit("https://rust-lang.org/", "Rust language");
+        s.toggle_bookmark("https://docs.rs/", "Docs for rust crates");
+        let got = s.suggest("rust", 5);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].url, "https://rust-lang.org/"); // address starts with the text
+        assert!(got.iter().any(|x| x.kind == "bookmark"));
+        assert!(s.suggest("   ", 5).is_empty());
+        assert!(s.suggest("zzzz", 5).is_empty());
+    }
+
+    #[test]
+    fn theme_accent_and_shield_settings_are_checked() {
+        let mut s = Store::in_memory();
+        s.set_theme("neon");
+        assert_eq!(s.settings.theme, "dark");
+        s.set_theme("light");
+        s.set_accent("not-a-colour");
+        assert_eq!(s.settings.accent, "blue");
+        s.set_accent("pink");
+        assert!(s.theme_json().contains("#f9a8d4"));
+        s.set_shield_off("Example.com", true);
+        s.set_shield_off("example.com", true);
+        assert!(s.shield_is_off("example.com"));
+        assert_eq!(s.settings.shield_off.len(), 1);
+        s.set_shield_off("example.com", false);
+        assert!(!s.shield_is_off("example.com"));
+        s.set_privacy("https_upgrade", false);
+        assert!(!s.settings.https_upgrade);
     }
 }

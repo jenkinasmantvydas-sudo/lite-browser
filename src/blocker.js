@@ -4,6 +4,15 @@
   if (window.__liteBlock) return;
   window.__liteBlock = true;
 
+  // Sites where the user switched the blocker off. In an iframe we look at the
+  // page that contains it (ancestorOrigins), not at the iframe's own address.
+  try {
+    const exempt = new Set(__EXEMPT__);
+    const ao = location.ancestorOrigins;
+    const top = ao && ao.length ? new URL(ao[ao.length - 1]).hostname : location.hostname;
+    if (exempt.has(top.toLowerCase())) return;
+  } catch (_) {}
+
   const blocked = new Set(__DOMAINS__);
 
   // ---- counting: tell Rust how many requests we stopped (batched) ----------

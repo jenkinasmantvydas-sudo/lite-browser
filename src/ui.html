@@ -13,9 +13,26 @@
     --hover: #30333a;
     --fg: #e8eaed;
     --muted: #9aa0a6;
-    --accent: #8ab4f8;
+    --accent: var(--accent-d, #8ab4f8);
+    --on-accent: #111;
     --star: #fdd663;
     --field: #14151a;
+    --dim: #1b1c20;
+    --shadow: 0 8px 24px rgba(0,0,0,.45);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --strip: #dfe2e8; --bar: #f6f7f9; --tab: #f6f7f9; --hover: #e6e8ee;
+    --fg: #1f2328; --muted: #5f6670; --accent: var(--accent-l, #1a5fd0); --on-accent: #fff;
+    --star: #d49b00; --field: #fff; --dim: #eceef2; --shadow: 0 8px 24px rgba(0,0,0,.18);
+  }
+  @media (prefers-color-scheme: light) {
+    :root[data-theme="system"] {
+      color-scheme: light;
+      --strip: #dfe2e8; --bar: #f6f7f9; --tab: #f6f7f9; --hover: #e6e8ee;
+      --fg: #1f2328; --muted: #5f6670; --accent: var(--accent-l, #1a5fd0); --on-accent: #fff;
+      --star: #d49b00; --field: #fff; --dim: #eceef2; --shadow: 0 8px 24px rgba(0,0,0,.18);
+    }
   }
   * { box-sizing: border-box; }
   html, body {
@@ -73,7 +90,7 @@
   #badge {
     display: none; position: absolute; top: -1px; right: -3px;
     min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
-    background: var(--accent); color: #111; font-size: 9.5px; font-weight: 600;
+    background: var(--accent); color: var(--on-accent); font-size: 9.5px; font-weight: 600;
     line-height: 15px; text-align: center;
   }
   #shield.has #badge { display: block; }
@@ -91,6 +108,24 @@
   #findInput:focus { border-color: var(--accent); }
   #findCount { color: var(--muted); min-width: 90px; }
   #findCount.none { color: #f28b82; }
+
+  /* ---- Address suggestions: drawn over the page area while you type ---- */
+  #suggest {
+    display: none; position: absolute; left: 0; right: 0; bottom: 0; top: 84px;
+    background: var(--dim); padding: 6px 0;
+  }
+  body[data-extra="find"] #suggest { top: 124px; }
+  body.has-sug #suggest { display: block; }
+  #sugList { background: var(--bar); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+  .sug {
+    display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .sug.sel, .sug:hover { background: var(--hover); }
+  .sug svg { width: 15px; height: 15px; flex: none; fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .sug.bookmark svg { stroke: var(--star); }
+  .sug .t { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+  .sug .u { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body data-extra="none">
@@ -119,6 +154,8 @@
     </div>
   </div>
 
+  <div id="suggest"><div id="sugList"></div></div>
+
 <script>
   // Talk to the Rust side. Everything we send is a small JSON message.
   const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
@@ -130,7 +167,14 @@
   let state = { tabs: [], blocker: true, bookmarked: false, extra: 'none', find_count: null };
 
   // Rust calls this whenever anything changes.
-  window.setState = (s) => { state = s; render(); };
+  window.setState = (s) => { state = s; applyTheme(s.theme); render(); };
+  function applyTheme(t) {
+    if (!t) return;
+    const r = document.documentElement;
+    r.dataset.theme = t.theme;
+    r.style.setProperty('--accent-d', t.ad);
+    r.style.setProperty('--accent-l', t.al);
+  }
 
   // Rust calls these for Ctrl+L and Ctrl+F.
   window.focusAddress = () => { address.focus(); address.select(); };
@@ -228,11 +272,56 @@
   let justFocused = false;
   address.addEventListener('focus', () => { address.select(); justFocused = true; });
   address.addEventListener('mouseup', (e) => { if (justFocused) { e.preventDefault(); justFocused = false; } });
+  // ---- suggestions ----
+  let sugs = [], sel = -1;
+  const sugList = $('sugList');
+  const ICONS = {
+    bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
+    history: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+  };
+  window.setSuggest = (list) => {
+    sugs = Array.isArray(list) ? list : [];
+    sel = -1;
+    drawSuggestions();
+  };
+  function drawSuggestions() {
+    document.body.classList.toggle('has-sug', sugs.length > 0);
+    // Line the list up under the address bar (clear of the sidebar when it is open).
+    const box = address.getBoundingClientRect();
+    const left = state.sidebar ? Math.max(box.left, 240) : box.left;
+    sugList.style.marginLeft = left + 'px';
+    sugList.style.width = Math.max(200, box.right - left) + 'px';
+    sugList.replaceChildren(...sugs.map((s, i) => {
+      const row = document.createElement('div');
+      row.className = 'sug ' + s.kind + (i === sel ? ' sel' : '');
+      row.innerHTML = '<svg viewBox="0 0 24 24">' + (ICONS[s.kind] || ICONS.history) + '</svg>'; // fixed icon markup only
+      const t = document.createElement('span'); t.className = 't'; t.textContent = s.title || s.url;
+      const u = document.createElement('span'); u.className = 'u'; u.textContent = s.url;
+      row.append(t, u);
+      row.addEventListener('mousedown', (e) => e.preventDefault()); // keep focus so blur doesn't close first
+      row.addEventListener('click', () => { send({ cmd: 'navigate', input: s.url }); closeSuggest(); address.blur(); });
+      return row;
+    }));
+  }
+  function closeSuggest() { if (sugs.length) send({ cmd: 'suggest_close' }); sugs = []; sel = -1; document.body.classList.remove('has-sug'); }
+  address.addEventListener('input', () => {
+    const v = address.value.trim();
+    if (v) send({ cmd: 'suggest', text: v }); else closeSuggest();
+  });
+  address.addEventListener('blur', () => closeSuggest());
+
   address.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      send({ cmd: 'navigate', input: address.value });
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!sugs.length) return;
+      e.preventDefault();
+      sel = ((sel + 1) + (e.key === 'ArrowDown' ? 1 : -1) + sugs.length + 1) % (sugs.length + 1) - 1;
+      drawSuggestions();
+    } else if (e.key === 'Enter') {
+      send({ cmd: 'navigate', input: sel >= 0 && sugs[sel] ? sugs[sel].url : address.value });
+      closeSuggest();
       address.blur();
     } else if (e.key === 'Escape') {
+      closeSuggest();
       address.blur();
       render();
     }
@@ -244,7 +333,8 @@
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
     let msg = null;
-    if (mod && key === 't') msg = { cmd: 'new_tab' };
+    if (mod && e.shiftKey && key === 't') msg = { cmd: 'reopen_tab' };
+    else if (mod && key === 't') msg = { cmd: 'new_tab' };
     else if (mod && key === 'w') msg = { cmd: 'close_tab_active' };
     else if (mod && key === 'l') { e.preventDefault(); window.focusAddress(); return; }
     else if (mod && key === 'r') msg = { cmd: 'reload' };

@@ -135,6 +135,12 @@ enum ToolbarMsg {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ReopenTab,
+    /// Switch the blocker off/on for the site you are on.
+    ToggleSiteShield,
+    /// The address bar text changed: look for suggestions.
+    Suggest { text: String },
+    SuggestClose,
     FindOpen,
     FindClose,
     /// Typed in the find box: search from the start of the match.
@@ -177,6 +183,7 @@ enum Shortcut {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ReopenTab,
 }
 
 /// Messages our OWN pages may send. These are only accepted from addresses
@@ -197,6 +204,11 @@ enum InternalMsg {
     SetEngine { key: String },
     SetCustomSearch { url: String },
     ToggleBlocker,
+    SetTheme { value: String },
+    SetAccent { value: String },
+    SetPrivacy { key: String, on: bool },
+    ShieldRemove { host: String },
+    ClearSiteData,
 }
 
 /// JavaScript injected into the top frame of every page. It reports address
@@ -218,7 +230,7 @@ const TAB_INIT_SCRIPT: &str = r#"
     const mod = e.ctrlKey || e.metaKey;
     const key = (e.key || '').toLowerCase();
     let action = null;
-    if (mod && key === 't') action = 'new_tab';
+    if (mod && !e.shiftKey && key === 't') action = 'new_tab';
     else if (mod && key === 'w') action = 'close_tab';
     else if (mod && key === 'l') action = 'focus_address';
     else if ((mod && key === 'r') || e.key === 'F5') action = 'reload';
@@ -228,6 +240,7 @@ const TAB_INIT_SCRIPT: &str = r#"
     else if (mod && !e.shiftKey && key === 'j') action = 'downloads';
     else if (mod && e.shiftKey && key === 'o') action = 'bookmarks';
     else if (mod && !e.shiftKey && key === 'b') action = 'sidebar';
+    else if (mod && e.shiftKey && key === 't') action = 'reopen_tab';
     else if (mod && (e.key === '+' || e.key === '=')) action = 'zoom_in';
     else if (mod && (e.key === '-' || e.key === '_')) action = 'zoom_out';
     else if (mod && e.key === '0') action = 'zoom_reset';
@@ -243,6 +256,36 @@ const TAB_INIT_SCRIPT: &str = r#"
     e.preventDefault();
     send({ cmd: 'shortcut', action: e.deltaY < 0 ? 'zoom_in' : 'zoom_out' });
   }, { capture: true, passive: false });
+})();
+"#;
+
+/// Cleans links just before you click them: removes tracking parameters and
+/// opens http:// links as https://. The two switches are filled in by Rust.
+/// (The parameter names match `TRACKING_PARAMS` in urls.rs.)
+const LINK_SCRIPT: &str = r#"
+(() => {
+  const STRIP = __STRIP__, UPGRADE = __UPGRADE__;
+  const names = new Set(['fbclid','gclid','dclid','gbraid','wbraid','msclkid','yclid','igshid','mc_eid','mc_cid','_ga','_gl','twclid','ttclid','li_fat_id','vero_id']);
+  const local = (h) => h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || !h.includes('.')
+    || /^(10|127)\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+  const clean = (a) => {
+    try {
+      if (!a || !a.href || !/^https?:$/.test(a.protocol)) return;
+      const u = new URL(a.href);
+      let changed = false;
+      if (STRIP) {
+        for (const k of [...u.searchParams.keys()]) {
+          if (k.toLowerCase().startsWith('utm_') || names.has(k.toLowerCase())) { u.searchParams.delete(k); changed = true; }
+        }
+      }
+      if (UPGRADE && u.protocol === 'http:' && !u.port && !local(u.hostname)) { u.protocol = 'https:'; changed = true; }
+      if (changed) a.href = u.href;
+    } catch (_) {}
+  };
+  const find = (e) => e.target && e.target.closest ? e.target.closest('a[href]') : null;
+  for (const type of ['mousedown', 'click', 'auxclick', 'keydown']) {
+    addEventListener(type, (e) => clean(find(e)), true);
+  }
 })();
 "#;
 
@@ -502,6 +545,11 @@ struct UiState<'a> {
     sidebar: bool,
     /// Zoom of the active tab in percent.
     zoom: u32,
+    /// Theme and accent colours (a small JSON object).
+    theme: serde_json::Value,
+    /// The site the active tab is on, and whether the blocker is off there.
+    site: String,
+    site_exempt: bool,
 }
 
 struct App {
@@ -524,6 +572,10 @@ struct App {
     dirty: bool,
     extra: Extra,
     find_count: Option<u32>,
+    /// Recently closed tabs, newest last (for Ctrl+Shift+T).
+    closed: Vec<SavedTab>,
+    /// Extra height of the toolbar while the suggestion list is showing.
+    suggest_px: u32,
 }
 
 impl App {
@@ -590,6 +642,8 @@ impl App {
             dirty: false,
             extra: Extra::None,
             find_count: None,
+            closed: Vec::new(),
+            suggest_px: 0,
         })
     }
 
@@ -625,6 +679,7 @@ impl App {
 
     /// Open the tabs given on the command line, or else restore last session.
     fn start(&mut self, urls_from_args: Vec<String>) {
+        self.apply_blocker_settings();
         if !urls_from_args.is_empty() {
             for url in urls_from_args {
                 let url = self.normalize(&url);
@@ -663,10 +718,19 @@ impl App {
         );
         let nav_blocker = Rc::clone(&self.blocker);
 
+        let (strip, upgrade) = {
+            let s = &lock(&self.store).settings;
+            (s.strip_tracking, s.https_upgrade)
+        };
+        let link_script = LINK_SCRIPT
+            .replace("__STRIP__", if strip { "true" } else { "false" })
+            .replace("__UPGRADE__", if upgrade { "true" } else { "false" });
+
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_url(urls::to_real(url))
             .with_initialization_script_for_main_only(TAB_INIT_SCRIPT, true)
+            .with_initialization_script_for_main_only(link_script, true)
             .with_back_forward_navigation_gestures(true)
             .with_ipc_handler(move |request| {
                 // Is this message from one of OUR pages? Only the real
@@ -816,7 +880,13 @@ impl App {
             return;
         };
         // Removing the tab drops its WebView, which destroys the page and frees memory.
-        self.tabs.remove(idx);
+        let gone = self.tabs.remove(idx);
+        if gone.url != "about:blank" {
+            self.closed.push(SavedTab { url: gone.url, title: gone.title });
+            if self.closed.len() > 20 {
+                self.closed.remove(0);
+            }
+        }
 
         if self.tabs.is_empty() {
             let home = self.home_url();
@@ -841,7 +911,12 @@ impl App {
     }
 
     fn navigate(&mut self, input: &str) {
-        let url = self.normalize(input);
+        let mut url = self.normalize(input);
+        if lock(&self.store).settings.strip_tracking {
+            if let Some(clean) = urls::strip_tracking(&url) {
+                url = clean;
+            }
+        }
         let active = self.active;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active) {
             tab.url = url.clone();
@@ -947,9 +1022,14 @@ impl App {
             let (Some(page), Some(webview)) = (urls::internal_page(&tab.url), &tab.webview) else {
                 continue;
             };
-            let json = pages::data_json(page, &lock(&self.store));
+            let (json, theme) = {
+                let store = lock(&self.store);
+                (pages::data_json(page, &store), store.theme_json())
+            };
             if let Some(json) = json {
-                let _ = webview.evaluate_script(&format!("window.setData && window.setData({json})"));
+                let _ = webview.evaluate_script(&format!(
+                    "window.applyTheme && window.applyTheme({theme}); window.setData && window.setData({json})"
+                ));
             }
         }
     }
@@ -1055,6 +1135,13 @@ impl App {
     /// Send the current tab list to the toolbar so it can redraw.
     fn push_state(&mut self) {
         self.sync_ui_info();
+        let active_url = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        self.blocker.set_current(&active_url);
         let bookmarked = {
             let store = lock(&self.store);
             self.tabs
@@ -1062,6 +1149,11 @@ impl App {
                 .find(|t| t.id == self.active)
                 .is_some_and(|t| store.is_bookmarked(&t.url))
         };
+        // Take each lock separately: holding two guards at once would deadlock.
+        let theme: serde_json::Value =
+            serde_json::from_str(&lock(&self.store).theme_json()).unwrap_or_default();
+        let site = self.active_site();
+        let site_exempt = lock(&self.store).shield_is_off(&site);
         let state = UiState {
             tabs: self
                 .tabs
@@ -1080,6 +1172,9 @@ impl App {
             extra: self.extra,
             find_count: self.find_count,
             sidebar: self.sidebar_open,
+            theme,
+            site,
+            site_exempt,
             zoom: self
                 .tabs
                 .iter()
@@ -1125,7 +1220,9 @@ impl App {
 
     fn layout(&self) {
         let toolbar_height = self.toolbar_height();
-        let _ = self.toolbar.set_bounds(self.host.toolbar_bounds(toolbar_height));
+        let _ = self
+            .toolbar
+            .set_bounds(self.host.toolbar_bounds(toolbar_height + self.suggest_extra(toolbar_height)));
         let _ = self.sidebar.set_bounds(self.host.sidebar_bounds(toolbar_height));
         let _ = self.sidebar.set_visible(self.sidebar_open);
         for tab in &self.tabs {
@@ -1165,8 +1262,18 @@ impl App {
                     self.push_state();
                 }
             }
-            UserEvent::OpenInNewTab(url) => {
+            UserEvent::OpenInNewTab(mut url) => {
                 if urls::is_web_url(&url) {
+                    let (strip, upgrade) = {
+                        let s = &lock(&self.store).settings;
+                        (s.strip_tracking, s.https_upgrade)
+                    };
+                    if strip {
+                        url = urls::strip_tracking(&url).unwrap_or(url);
+                    }
+                    if upgrade {
+                        url = urls::upgrade_https(&url).unwrap_or(url);
+                    }
                     self.open_tab(url);
                 }
             }
@@ -1222,6 +1329,10 @@ impl App {
             ToolbarMsg::ZoomIn => self.zoom_step(1),
             ToolbarMsg::ZoomOut => self.zoom_step(-1),
             ToolbarMsg::ZoomReset => self.zoom_step(0),
+            ToolbarMsg::ReopenTab => self.reopen_tab(),
+            ToolbarMsg::ToggleSiteShield => self.toggle_site_shield(),
+            ToolbarMsg::Suggest { text } => self.suggest(&text),
+            ToolbarMsg::SuggestClose => self.close_suggestions(),
             ToolbarMsg::FindOpen => self.set_extra(Extra::Find),
             ToolbarMsg::FindClose => self.set_extra(Extra::None),
             ToolbarMsg::FindText { text } => self.find_text(&text),
@@ -1240,11 +1351,89 @@ impl App {
             store.settings.blocker = on;
             store.save_settings();
         }
+        self.rebuild_tabs();
+    }
+
+    /// Destroy every page and re-create the one you are looking at (the others
+    /// are rebuilt when you switch to them). Needed when a setting that is baked
+    /// into the page scripts changes.
+    fn rebuild_tabs(&mut self) {
+        self.apply_blocker_settings();
         for tab in &mut self.tabs {
             tab.webview = None;
             tab.blocked = 0;
         }
         self.show_tab(self.active, true);
+    }
+
+    fn apply_blocker_settings(&self) {
+        let exempt = lock(&self.store).settings.shield_off.clone();
+        self.blocker.set_exempt(&exempt);
+    }
+
+    fn reopen_tab(&mut self) {
+        if let Some(tab) = self.closed.pop() {
+            let id = self.add_suspended_tab(tab.url, tab.title);
+            self.show_tab(id, true);
+        }
+    }
+
+    fn active_site(&self) -> String {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .filter(|t| urls::is_web_url(&t.url))
+            .and_then(|t| blocker::host_of(&t.url).map(str::to_ascii_lowercase))
+            .unwrap_or_default()
+    }
+
+    fn toggle_site_shield(&mut self) {
+        let site = self.active_site();
+        if site.is_empty() {
+            return;
+        }
+        {
+            let mut store = lock(&self.store);
+            let off = store.shield_is_off(&site);
+            store.set_shield_off(&site, !off);
+        }
+        self.rebuild_tabs();
+    }
+
+    fn suggest(&mut self, text: &str) {
+        let list = lock(&self.store).suggest(text, 6);
+        self.suggest_px = if list.is_empty() { 0 } else { 12 + 40 * list.len() as u32 };
+        let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+        let _ = self
+            .toolbar
+            .evaluate_script(&format!("window.setSuggest && window.setSuggest({json})"));
+        self.layout();
+        self.sync_page_visibility();
+    }
+
+    /// While suggestions show, the toolbar covers the whole window (the page is hidden).
+    fn suggest_extra(&self, toolbar_height: u32) -> u32 {
+        if self.suggest_px == 0 {
+            0
+        } else {
+            self.host.size().1.saturating_sub(toolbar_height)
+        }
+    }
+
+    fn close_suggestions(&mut self) {
+        if self.suggest_px != 0 {
+            self.suggest_px = 0;
+            let _ = self.toolbar.evaluate_script("window.setSuggest && window.setSuggest([])");
+            self.layout();
+            self.sync_page_visibility();
+        }
+    }
+
+    /// While the suggestion list is open it sits on top of the page area, so the page is hidden.
+    fn sync_page_visibility(&self) {
+        if let Some(webview) = self.active_webview() {
+            let _ = webview.set_visible(self.suggest_px == 0);
+        }
     }
 
     fn on_internal(&mut self, _tab_id: u32, msg: InternalMsg) {
@@ -1285,8 +1474,28 @@ impl App {
                 self.toggle_blocker();
                 return;
             }
+            InternalMsg::SetTheme { value } => lock(&self.store).set_theme(&value),
+            InternalMsg::SetAccent { value } => lock(&self.store).set_accent(&value),
+            InternalMsg::SetPrivacy { key, on } => {
+                lock(&self.store).set_privacy(&key, on);
+                // The link-cleaning script is baked into each page when it is
+                // created, so rebuild the pages to apply the new choice.
+                self.rebuild_tabs();
+                return;
+            }
+            InternalMsg::ShieldRemove { host } => {
+                lock(&self.store).set_shield_off(&host, false);
+                self.rebuild_tabs();
+                return;
+            }
+            InternalMsg::ClearSiteData => {
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.clear_all_browsing_data();
+                }
+            }
         }
         self.refresh_internal_pages();
+        self.push_state();
     }
 
     fn on_tab_msg(&mut self, id: u32, msg: TabMsg) {
@@ -1334,6 +1543,7 @@ impl App {
                 Shortcut::ZoomIn => self.zoom_step(1),
                 Shortcut::ZoomOut => self.zoom_step(-1),
                 Shortcut::ZoomReset => self.zoom_step(0),
+                Shortcut::ReopenTab => self.reopen_tab(),
             },
         }
     }
