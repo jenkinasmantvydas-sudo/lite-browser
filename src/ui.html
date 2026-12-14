@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lite Browser toolbar</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --strip: #16171a;
+    --bar: #25272c;
+    --tab: #25272c;
+    --hover: #30333a;
+    --fg: #e8eaed;
+    --muted: #9aa0a6;
+    --accent: var(--accent-d, #8ab4f8);
+    --on-accent: #111;
+    --star: #fdd663;
+    --field: #14151a;
+    --dim: #1b1c20;
+    --shadow: 0 8px 24px rgba(0,0,0,.45);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --strip: #dfe2e8; --bar: #f6f7f9; --tab: #f6f7f9; --hover: #e6e8ee;
+    --fg: #1f2328; --muted: #5f6670; --accent: var(--accent-l, #1a5fd0); --on-accent: #fff;
+    --star: #d49b00; --field: #fff; --dim: #eceef2; --shadow: 0 8px 24px rgba(0,0,0,.18);
+  }
+  :root[data-theme="midnight"] { --strip: #000; --bar: #0a0a0c; --tab: #0a0a0c; --hover: #1a1a1f; --field: #000; --dim: #050506; }
+  :root[data-theme="ocean"] { --strip: #08121c; --bar: #0f2030; --tab: #0f2030; --hover: #1a3550; --field: #08121c; --dim: #0b1622; }
+  :root[data-theme="forest"] { --strip: #09130e; --bar: #112219; --tab: #112219; --hover: #1c3a29; --field: #09130e; --dim: #0d1a13; }
+  @media (prefers-color-scheme: light) {
+    :root[data-theme="system"] {
+      color-scheme: light;
+      --strip: #dfe2e8; --bar: #f6f7f9; --tab: #f6f7f9; --hover: #e6e8ee;
+      --fg: #1f2328; --muted: #5f6670; --accent: var(--accent-l, #1a5fd0); --on-accent: #fff;
+      --star: #d49b00; --field: #fff; --dim: #eceef2; --shadow: 0 8px 24px rgba(0,0,0,.18);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bar); color: var(--fg);
+    font: 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
+
+  /* ---- Row 1: tab strip (40px) ---- */
+  #strip {
+    display: flex; align-items: flex-end; gap: 2px;
+    height: 40px; padding: 6px 8px 0; background: var(--strip);
+  }
+  #tabs { display: flex; gap: 2px; min-width: 0; flex: 0 1 auto; }
+  .tab {
+    position: relative; display: flex; align-items: center; gap: 6px;
+    flex: 0 1 210px; min-width: 56px; height: 34px; padding: 0 6px 0 12px;
+    border-radius: 8px 8px 0 0; color: var(--muted); cursor: default;
+  }
+  .tab:hover { background: var(--hover); }
+  .tab.active { background: var(--tab); color: var(--fg); }
+  .tab.active::before {
+    content: ''; position: absolute; left: 10px; right: 10px; top: 0; height: 2px;
+    border-radius: 0 0 2px 2px; background: var(--accent);
+  }
+  .tab.suspended .title { opacity: .55; font-style: italic; }
+  .tab.pinned { flex: none; width: 40px; min-width: 40px; padding: 0; justify-content: center; }
+  .tab.pinned .title { flex: none; font-weight: 700; font-size: 13px; text-align: center; }
+  .tab.private { box-shadow: inset 0 -2px 0 #a78bfa; }
+  .tab.private .title::before { content: '\1F576\FE0E  '; font-size: 11px; }
+  .tab.private.pinned .title::before { content: ''; }
+  .tab.dragover { box-shadow: inset 2px 0 0 var(--accent); }
+
+  /* ---- Tab right-click menu (drawn over the page area while open) ---- */
+  #menuBackdrop { display: none; position: fixed; left: 0; right: 0; bottom: 0; top: 40px; z-index: 40; background: var(--dim); }
+  body.has-menu #menuBackdrop { display: block; }
+  #ctx {
+    position: fixed; z-index: 50; min-width: 220px; padding: 6px; border-radius: 12px;
+    background: var(--bar); box-shadow: var(--shadow); border: 1px solid var(--hover);
+  }
+  #ctx button {
+    display: block; width: 100%; text-align: left; border: 0; background: transparent; color: var(--fg);
+    font: inherit; padding: 9px 12px; border-radius: 8px; cursor: pointer;
+  }
+  #ctx button:hover { background: var(--hover); }
+  #ctx hr { border: 0; border-top: 1px solid var(--hover); margin: 4px 2px; }
+  .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .close, #new, .nav {
+    position: relative; display: grid; place-items: center; border: 0; background: transparent;
+    color: var(--muted); border-radius: 50%; cursor: pointer; padding: 0;
+  }
+  .close { width: 20px; height: 20px; font-size: 15px; }
+  .close:hover, #new:hover, .nav:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+  #new { width: 28px; height: 28px; font-size: 18px; margin: 0 0 3px 4px; flex: none; }
+
+  /* ---- Row 2: navigation bar (44px) ---- */
+  #bar { display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 10px; background: var(--bar); }
+  .nav { width: 30px; height: 30px; flex: none; }
+  .nav svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #address {
+    flex: 1; min-width: 0; height: 30px; padding: 0 14px; margin: 0 4px 0 4px;
+    border: 1px solid transparent; border-radius: 15px;
+    background: var(--field); color: var(--fg); font: inherit; font-size: 13.5px; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  #address:focus { border-color: var(--accent); }
+
+  /* Bookmark star */
+  #star.on { color: var(--star); }
+  #star.on svg { fill: var(--star); }
+
+  /* Ad blocker shield + blocked-count badge */
+  #shield.on { color: var(--accent); }
+  #badge {
+    display: none; position: absolute; top: -1px; right: -3px;
+    min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
+    background: var(--accent); color: var(--on-accent); font-size: 9.5px; font-weight: 600;
+    line-height: 15px; text-align: center;
+  }
+  #shield.has #badge { display: block; }
+  #sideBtn.on { background: var(--hover); color: var(--accent); }
+
+  /* ---- Row 3: menu or find bar (40px), shown only when open ---- */
+  #extra { height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 12px; background: var(--strip); }
+  body[data-extra="none"] #extra { display: none; }
+  #find { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+  #findInput {
+    width: 280px; max-width: 50%; height: 28px; padding: 0 12px; border-radius: 14px;
+    border: 1px solid transparent; background: var(--field); color: var(--fg);
+    font: inherit; font-size: 13px; outline: none; user-select: text; -webkit-user-select: text;
+  }
+  #findInput:focus { border-color: var(--accent); }
+  #findCount { color: var(--muted); min-width: 90px; }
+  #findCount.none { color: #f28b82; }
+
+  /* ---- Address suggestions: drawn over the page area while you type ---- */
+  #suggest {
+    display: none; position: absolute; left: 0; right: 0; bottom: 0; top: 84px;
+    background: var(--dim); padding: 6px 0;
+  }
+  body[data-extra="find"] #suggest { top: 124px; }
+  body.has-sug #suggest { display: block; }
+  #sugList { background: var(--bar); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+  .sug {
+    display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .sug.sel, .sug:hover { background: var(--hover); }
+  .sug svg { width: 15px; height: 15px; flex: none; fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .sug.bookmark svg { stroke: var(--star); }
+  .sug .t { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+  .sug .u { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body data-extra="none">
+  <div id="strip">
+    <div id="tabs"></div>
+    <button id="new" title="New tab (Ctrl+T)">+</button>
+  </div>
+  <div id="bar">
+    <button class="nav" id="sideBtn" title="Sidebar (Ctrl+B)"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M10 5v14"/></svg></button>
+    <button class="nav" id="back" title="Back (Alt+Left)"><svg viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button>
+    <button class="nav" id="forward" title="Forward (Alt+Right)"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    <button class="nav" id="reload" title="Reload (Ctrl+R)"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/></svg></button>
+    <button class="nav" id="home" title="Home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 10v10h12V10"/></svg></button>
+    <input id="address" type="text" spellcheck="false" autocomplete="off"
+           placeholder="Search or enter address">
+    <button class="nav" id="star" title="Bookmark this page (Ctrl+D)"><svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9 6.8 19.7l1-5.9-4.3-4.1 5.9-.8z"/></svg></button>
+    <button class="nav" id="shield" title="Ad and tracker blocker"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/></svg><span id="badge"></span></button>
+  </div>
+  <div id="extra">
+    <div id="find">
+      <input id="findInput" type="text" spellcheck="false" autocomplete="off" placeholder="Find in page">
+      <span id="findCount"></span>
+      <button class="nav" id="findPrev" title="Previous (Shift+Enter)"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+      <button class="nav" id="findNext" title="Next (Enter)"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+      <button class="nav" id="findClose" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+  </div>
+
+  <div id="suggest"><div id="sugList"></div></div>
+  <div id="menuBackdrop"><div id="ctx"></div></div>
+
+<script>
+  // Talk to the Rust side. Everything we send is a small JSON message.
+  const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
+  const $ = (id) => document.getElementById(id);
+
+  const tabsEl = $('tabs');
+  const address = $('address');
+  const findInput = $('findInput');
+  let state = { tabs: [], blocker: true, bookmarked: false, extra: 'none', find_count: null };
+
+  // Rust calls this whenever anything changes.
+  window.setState = (s) => { state = s; applyTheme(s.theme); render(); };
+  function applyTheme(t) {
+    if (!t) return;
+    const r = document.documentElement;
+    r.dataset.theme = t.theme;
+    r.style.setProperty('--accent-d', t.ad);
+    r.style.setProperty('--accent-l', t.al);
+  }
+
+  // Rust calls these for Ctrl+L and Ctrl+F.
+  window.focusAddress = () => { address.focus(); address.select(); };
+  window.focusFind = () => { findInput.focus(); findInput.select(); };
+
+  function label(t) {
+    if (t.title) return t.title;
+    if (t.url.startsWith('lite://')) {
+      const name = t.url.slice(7);
+      return name === 'sets' ? 'Saved tabs' : name === 'newtab' ? 'New tab' : name.charAt(0).toUpperCase() + name.slice(1);
+    }
+    try { return new URL(t.url).host || 'New Tab'; } catch (_) { return 'New Tab'; }
+  }
+
+  function render() {
+    // Page titles are untrusted input: always use textContent, never innerHTML.
+    const nodes = state.tabs.map((t) => {
+      const el = document.createElement('div');
+      el.className = 'tab' + (t.active ? ' active' : '') + (t.suspended ? ' suspended' : '');
+      if (t.pinned) el.classList.add('pinned');
+      if (t.private) el.classList.add('private');
+      el.title = (t.private ? 'Private tab: ' : '') + (t.suspended ? label(t) + ' (suspended to save memory)' : label(t));
+      el.draggable = true;
+      el.addEventListener('mousedown', (e) => {
+        if (e.button === 1) { send({ cmd: 'close_tab', id: t.id }); }          // middle click closes
+        else if (e.button === 0) { send({ cmd: 'switch_tab', id: t.id }); }
+      });
+      el.addEventListener('contextmenu', (e) => { e.preventDefault(); openTabMenu(t, e.clientX, e.clientY); });
+      // Drag a tab to a new spot.
+      el.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', String(t.id)); e.dataTransfer.effectAllowed = 'move'; dragId = t.id; });
+      el.addEventListener('dragover', (e) => { if (dragId !== null) { e.preventDefault(); el.classList.add('dragover'); } });
+      el.addEventListener('dragleave', () => el.classList.remove('dragover'));
+      el.addEventListener('drop', (e) => {
+        e.preventDefault();
+        el.classList.remove('dragover');
+        if (dragId !== null && dragId !== t.id) send({ cmd: 'move_tab', id: dragId, before: t.id });
+        dragId = null;
+      });
+      el.addEventListener('dragend', () => { dragId = null; });
+      const title = document.createElement('span');
+      title.className = 'title';
+      title.textContent = t.pinned ? (label(t).trim()[0] || '?').toUpperCase() : label(t);
+      const close = document.createElement('button');
+      close.className = 'close';
+      close.textContent = '×';
+      close.addEventListener('mousedown', (e) => e.stopPropagation());
+      close.addEventListener('click', () => send({ cmd: 'close_tab', id: t.id }));
+      if (t.pinned) el.append(title); else el.append(title, close);
+      return el;
+    });
+    tabsEl.replaceChildren(...nodes);
+
+    const active = state.tabs.find((t) => t.active);
+
+    // Star: filled when this page is bookmarked.
+    const star = $('star');
+    star.classList.toggle('on', !!state.bookmarked);
+    star.title = state.bookmarked ? 'Remove bookmark (Ctrl+D)' : 'Bookmark this page (Ctrl+D)';
+
+    // Shield: highlighted when the blocker is on, badge shows blocked count.
+    const shield = $('shield');
+    const n = active ? active.blocked : 0;
+    shield.classList.toggle('on', !!state.blocker);
+    shield.classList.toggle('has', !!state.blocker && n > 0);
+    $('badge').textContent = n > 99 ? '99+' : String(n);
+    shield.title = state.blocker
+      ? 'Blocker on: ' + n + ' blocked on this page (click to turn off)'
+      : 'Blocker off (click to turn on)';
+
+    // The extra row (menu or find bar).
+    document.body.dataset.extra = state.extra;
+    $('sideBtn').classList.toggle('on', !!state.sidebar);
+    const count = $('findCount');
+    if (state.extra === 'find' && findInput.value && state.find_count !== null) {
+      count.textContent = state.find_count === 0 ? 'No matches' : state.find_count + (state.find_count === 1 ? ' match' : ' matches');
+      count.classList.toggle('none', state.find_count === 0);
+    } else {
+      count.textContent = '';
+      count.classList.remove('none');
+    }
+
+    // Don't overwrite the address while the user is typing in it.
+    if (active && document.activeElement !== address) {
+      address.value = (active.url === 'about:blank' || active.url === 'lite://newtab') ? '' : active.url;
+    }
+  }
+
+  let dragId = null;
+  // A file dropped on the toolbar must never navigate it away.
+  for (const type of ['dragover', 'drop']) {
+    addEventListener(type, (e) => {
+      if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault();
+    });
+  }
+  // Dropping a tab on the empty strip moves it to the end.
+  $('strip').addEventListener('dragover', (e) => { if (dragId !== null) e.preventDefault(); });
+  $('strip').addEventListener('drop', (e) => {
+    if (dragId !== null && e.target === $('strip')) { e.preventDefault(); send({ cmd: 'move_tab', id: dragId, before: null }); }
+    dragId = null;
+  });
+
+  // ---- tab right-click menu ----
+  const ctx = $('ctx');
+  function closeTabMenu() {
+    if (!document.body.classList.contains('has-menu')) return;
+    document.body.classList.remove('has-menu');
+    send({ cmd: 'overlay', open: false });
+  }
+  function openTabMenu(t, x, y) {
+    const items = [
+      [t.pinned ? 'Unpin tab' : 'Pin tab', 'pin'],
+      ['Duplicate tab', 'duplicate'],
+      t.active ? ['Reload', 'reload'] : (t.suspended ? null : ['Put to sleep', 'sleep']),
+      null,
+      ['Close tab', 'close'],
+      ['Close other tabs', 'close_others'],
+      ['Reopen closed tab', 'reopen'],
+    ];
+    ctx.replaceChildren(...items.map((it) => {
+      if (!it) return document.createElement('hr');
+      const b = document.createElement('button');
+      b.textContent = it[0];
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        document.body.classList.remove('has-menu');
+        send({ cmd: 'tab_action', id: t.id, action: it[1] });
+      });
+      return b;
+    }).filter(Boolean));
+    document.body.classList.add('has-menu');
+    ctx.style.left = Math.min(x, innerWidth - 240) + 'px';
+    ctx.style.top = '46px';
+    send({ cmd: 'overlay', open: true });
+  }
+  $('menuBackdrop').addEventListener('mousedown', (e) => { if (e.target === $('menuBackdrop')) closeTabMenu(); });
+  addEventListener('keydown', (e) => { if (e.key === 'Escape') closeTabMenu(); });
+  // Clicking anywhere on the strip (another tab, +) closes the menu first.
+  $('strip').addEventListener('mousedown', () => closeTabMenu(), true);
+
+  $('new').addEventListener('click', () => send({ cmd: 'new_tab' }));
+  $('back').addEventListener('click', () => send({ cmd: 'back' }));
+  $('forward').addEventListener('click', () => send({ cmd: 'forward' }));
+  $('reload').addEventListener('click', () => send({ cmd: 'reload' }));
+  $('home').addEventListener('click', () => send({ cmd: 'home' }));
+  $('star').addEventListener('click', () => send({ cmd: 'toggle_bookmark' }));
+  $('shield').addEventListener('click', () => send({ cmd: 'toggle_blocker' }));
+  $('sideBtn').addEventListener('click', () => send({ cmd: 'toggle_sidebar' }));
+
+  // ---- find bar ----
+  findInput.addEventListener('input', () => send({ cmd: 'find_text', text: findInput.value }));
+  findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { send({ cmd: 'find', text: findInput.value, forward: !e.shiftKey }); e.preventDefault(); }
+    else if (e.key === 'Escape') { send({ cmd: 'find_close' }); }
+  });
+  $('findNext').addEventListener('click', () => send({ cmd: 'find', text: findInput.value, forward: true }));
+  $('findPrev').addEventListener('click', () => send({ cmd: 'find', text: findInput.value, forward: false }));
+  $('findClose').addEventListener('click', () => send({ cmd: 'find_close' }));
+
+  // ---- address bar ----
+  // Clicking the address bar selects everything (like other browsers).
+  // The mouseup would normally undo the selection, so we swallow it once.
+  let justFocused = false;
+  address.addEventListener('focus', () => { address.select(); justFocused = true; });
+  address.addEventListener('mouseup', (e) => { if (justFocused) { e.preventDefault(); justFocused = false; } });
+  // ---- suggestions ----
+  let sugs = [], sel = -1;
+  const sugList = $('sugList');
+  const ICONS = {
+    bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
+    history: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+  };
+  window.setSuggest = (list) => {
+    sugs = Array.isArray(list) ? list : [];
+    sel = -1;
+    drawSuggestions();
+  };
+  function drawSuggestions() {
+    document.body.classList.toggle('has-sug', sugs.length > 0);
+    // Line the list up under the address bar (clear of the sidebar when it is open).
+    const box = address.getBoundingClientRect();
+    const left = state.sidebar ? Math.max(box.left, 240) : box.left;
+    sugList.style.marginLeft = left + 'px';
+    sugList.style.width = Math.max(200, box.right - left) + 'px';
+    sugList.replaceChildren(...sugs.map((s, i) => {
+      const row = document.createElement('div');
+      row.className = 'sug ' + s.kind + (i === sel ? ' sel' : '');
+      row.innerHTML = '<svg viewBox="0 0 24 24">' + (ICONS[s.kind] || ICONS.history) + '</svg>'; // fixed icon markup only
+      const t = document.createElement('span'); t.className = 't'; t.textContent = s.title || s.url;
+      const u = document.createElement('span'); u.className = 'u'; u.textContent = s.url;
+      row.append(t, u);
+      row.addEventListener('mousedown', (e) => e.preventDefault()); // keep focus so blur doesn't close first
+      row.addEventListener('click', () => { send({ cmd: 'navigate', input: s.url }); closeSuggest(); address.blur(); });
+      return row;
+    }));
+  }
+  function closeSuggest() { if (sugs.length) send({ cmd: 'suggest_close' }); sugs = []; sel = -1; document.body.classList.remove('has-sug'); }
+  address.addEventListener('input', () => {
+    const v = address.value.trim();
+    if (v) send({ cmd: 'suggest', text: v }); else closeSuggest();
+  });
+  address.addEventListener('blur', () => closeSuggest());
+
+  address.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!sugs.length) return;
+      e.preventDefault();
+      sel = ((sel + 1) + (e.key === 'ArrowDown' ? 1 : -1) + sugs.length + 1) % (sugs.length + 1) - 1;
+      drawSuggestions();
+    } else if (e.key === 'Enter') {
+      send({ cmd: 'navigate', input: sel >= 0 && sugs[sel] ? sugs[sel].url : address.value });
+      closeSuggest();
+      address.blur();
+    } else if (e.key === 'Escape') {
+      closeSuggest();
+      address.blur();
+      render();
+    }
+  });
+
+  // Keyboard shortcuts while the toolbar itself has focus
+  // (inside web pages, the same shortcuts are caught by a script Rust injects).
+  addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    let msg = null;
+    if (mod && e.shiftKey && key === 't') msg = { cmd: 'reopen_tab' };
+    else if (mod && e.shiftKey && key === 'n') msg = { cmd: 'new_private_tab' };
+    else if (mod && key === 't') msg = { cmd: 'new_tab' };
+    else if (mod && key === 'w') msg = { cmd: 'close_tab_active' };
+    else if (mod && key === 'l') { e.preventDefault(); window.focusAddress(); return; }
+    else if (mod && key === 'r') msg = { cmd: 'reload' };
+    else if (mod && !e.shiftKey && key === 'd') msg = { cmd: 'toggle_bookmark' };
+    else if (mod && !e.shiftKey && key === 'f') msg = { cmd: 'find_open' };
+    else if (mod && !e.shiftKey && key === 'h') msg = { cmd: 'open', page: 'history' };
+    else if (mod && !e.shiftKey && key === 'j') msg = { cmd: 'open', page: 'downloads' };
+    else if (mod && e.shiftKey && key === 'o') msg = { cmd: 'open', page: 'bookmarks' };
+    else if (mod && !e.shiftKey && key === 'b') msg = { cmd: 'toggle_sidebar' };
+    else if (mod && (e.key === '+' || e.key === '=')) msg = { cmd: 'zoom_in' };
+    else if (mod && (e.key === '-' || e.key === '_')) msg = { cmd: 'zoom_out' };
+    else if (mod && e.key === '0') msg = { cmd: 'zoom_reset' };
+    else if (e.altKey && e.key === 'ArrowLeft') msg = { cmd: 'back' };
+    else if (e.altKey && e.key === 'ArrowRight') msg = { cmd: 'forward' };
+    else if (e.ctrlKey && e.key === 'Tab') msg = { cmd: e.shiftKey ? 'prev_tab' : 'next_tab' };
+    if (msg) { e.preventDefault(); send(msg); }
+  });
+
+  // Tell Rust we're loaded so it can send the current tab list.
+  send({ cmd: 'ready' });
+</script>
+</body>
+</html>
