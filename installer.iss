@@ -28,7 +28,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"
 Root: HKCU; Subkey: "Software\Classes\LiteBrowserURL"; ValueType: string; ValueData: "Lite Browser URL"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\LiteBrowserURL"; ValueName: "URL Protocol"; ValueType: string; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\LiteBrowserURL\DefaultIcon"; ValueType: string; ValueData: "{app}\lite-browser.exe,0"
-Root: HKCU; Subkey: "Software\Classes\LiteBrowserURL\shell\open\command"; ValueType: string; ValueData: """"{app}\lite-browser.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\LiteBrowserURL\shell\open\command"; ValueType: string; ValueData: """{app}\lite-browser.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\LiteBrowser"; ValueType: string; ValueData: "Lite Browser"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\LiteBrowser\Capabilities"; ValueName: "ApplicationName"; ValueType: string; ValueData: "Lite Browser"
 Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\LiteBrowser\Capabilities"; ValueName: "ApplicationDescription"; ValueType: string; ValueData: "A small, fast, lightweight browser"
