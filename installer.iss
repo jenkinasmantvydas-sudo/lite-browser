@@ -3,7 +3,7 @@
 
 [Setup]
 AppName=Lite Browser
-AppVersion=0.1.0
+AppVersion=0.2.0
 AppPublisher=jenkinasmantvydas-sudo
 AppCopyright=Copyright (c) 2026 jenkinasmantvydas-sudo
 LicenseFile=LICENSE
