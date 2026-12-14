@@ -11,6 +11,8 @@ fn main() {
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon("assets/icon.ico");
         resource.set("ProductName", "Lite Browser");
+        resource.set("LegalCopyright", "Copyright (c) 2026 jenkinasmantvydas-sudo. MIT licence.");
+        resource.set("CompanyName", "jenkinasmantvydas-sudo");
         resource.set("FileDescription", "Lite Browser");
         resource.set("OriginalFilename", "lite-browser.exe");
         if let Err(error) = resource.compile() {
