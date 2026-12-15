@@ -1,7 +1,7 @@
 # Lite Browser
 
 A small, fast, lightweight desktop browser written in Rust (`tao` + `wry`, using the
-system webview: WebView2 on Windows). Created by **jenkinasmantvydas-sudo**.
+system webview: WebView2 on Windows). Created by **mantvydas089**.
 
 ## Features
 Tabs with automatic sleep (very low memory), pinned tabs, drag to reorder, tab right-click menu,
