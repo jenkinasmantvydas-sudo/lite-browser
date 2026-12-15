@@ -4,8 +4,8 @@
 [Setup]
 AppName=Lite Browser
 AppVersion=0.2.0
-AppPublisher=jenkinasmantvydas-sudo
-AppCopyright=Copyright (c) 2026 jenkinasmantvydas-sudo
+AppPublisher=mantvydas089
+AppCopyright=Copyright (c) 2026 mantvydas089
 LicenseFile=LICENSE
 DefaultDirName={autopf}\Lite Browser
 DefaultGroupName=Lite Browser
