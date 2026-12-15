@@ -501,7 +501,7 @@ function build() {
     el('h2', {}, 'About'),
     el('div', { class: 'card' },
       el('div', { id: 'about' }),
-      el('p', { class: 'note' }, 'Free software under the MIT licence. Project page: https://github.com/jenkinasmantvydas-sudo/lite-browser')),
+      el('p', { class: 'note' }, 'Free software under the MIT licence. Project page: https://github.com/mantvydas089/lite-browser')),
     el('h2', {}, 'Your data'),
     el('div', { class: 'card' },
       el('div', { id: 'dir' }),
