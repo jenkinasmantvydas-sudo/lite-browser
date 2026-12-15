@@ -628,7 +628,7 @@ impl Store {
             if !lt.contains(&q) && !lu.contains(&q) {
                 return;
             }
-            if !seen.insert(url.to_string()) {
+            if !seen.insert(url.to_string()) || !seen.insert(format!("t:{lt}")) {
                 return;
             }
             let bare = lu.split_once("://").map_or(lu.as_str(), |x| x.1);

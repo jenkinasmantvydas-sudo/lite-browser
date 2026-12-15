@@ -292,6 +292,12 @@ const TAB_INIT_SCRIPT: &str = r#"
 /// Cleans links just before you click them: removes tracking parameters and
 /// opens http:// links as https://. The two switches are filled in by Rust.
 /// (The parameter names match `TRACKING_PARAMS` in urls.rs.)
+const PRIVATE_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>Private tab</title>
+<style>html,body{height:100%;margin:0}body{background:#17141f;color:#e8e4f2;font:15px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;text-align:center}
+div{max-width:460px;padding:24px}h1{font-size:26px;margin:0 0 10px}p{color:#aaa3c0;line-height:1.5;margin:6px 0}b{color:#b79cff}</style>
+<div><h1>&#128374; <b>Private tab</b></h1><p>Type a website or a search in the address bar above.</p>
+<p>This tab's history, cookies and logins are thrown away when you close it, and it is not saved in your session.</p></div>"#;
+
 const LINK_SCRIPT: &str = r#"
 (() => {
   const STRIP = __STRIP__, UPGRADE = __UPGRADE__;
@@ -866,9 +872,14 @@ impl App {
             .replace("__STRIP__", if strip { "true" } else { "false" })
             .replace("__UPGRADE__", if upgrade { "true" } else { "false" });
 
-        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
-            .with_bounds(bounds)
-            .with_url(urls::to_real(url))
+        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context).with_bounds(bounds);
+        // An empty private tab shows a small explanation instead of a blank page.
+        let builder = if private && url == "about:blank" {
+            builder.with_html(PRIVATE_HTML)
+        } else {
+            builder.with_url(urls::to_real(url))
+        };
+        let builder = builder
             .with_initialization_script_for_main_only(TAB_INIT_SCRIPT, true)
             .with_initialization_script_for_main_only(link_script, true)
             .with_incognito(private)
