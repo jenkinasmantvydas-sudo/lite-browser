@@ -2,9 +2,9 @@
 name = "lite-browser"
 version = "0.2.0"
 edition = "2021"
-authors = ["jenkinasmantvydas-sudo"]
+authors = ["mantvydas089"]
 license = "MIT"
-repository = "https://github.com/jenkinasmantvydas-sudo/lite-browser"
+repository = "https://github.com/mantvydas089/lite-browser"
 description = "A small, lightweight browser built on tao + wry"
 
 [dependencies]
