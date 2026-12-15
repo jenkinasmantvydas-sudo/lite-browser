@@ -347,11 +347,32 @@ const READER_SCRIPT: &str = r#"
     const n = textLen(el);
     if (n > best) { best = n; root = el; }
   }
+  // Pages without a clear <article>: the best container is the one that
+  // holds the most long paragraphs (link lists and menus have none).
+  if (root === document.body) {
+    const score = new Map();
+    for (const p of document.querySelectorAll('p')) {
+      if (p.closest(skip)) continue;
+      const len = p.textContent.trim().length;
+      if (len < 80) continue;
+      let up = p.parentElement;
+      for (let i = 0; i < 3 && up && up !== document.body; i++, up = up.parentElement) {
+        score.set(up, (score.get(up) || 0) + len / (i + 1));
+      }
+    }
+    let top = 0;
+    for (const [el, n] of score) if (n > top) { top = n; root = el; }
+  }
 
   const blocks = [];
   let chars = 0;
   for (const el of root.querySelectorAll('h1,h2,h3,h4,p,blockquote,pre,ul,ol,img')) {
     if (el.closest(skip)) continue;
+    if (/^H[1-4]$/.test(el.tagName) && el.closest('a,li')) continue;
+    if (el.tagName === 'UL' || el.tagName === 'OL') {
+      const links = [...el.querySelectorAll('a')].reduce((n, a) => n + a.textContent.length, 0);
+      if (links > el.textContent.length * 0.6) continue;
+    }
     if (el.tagName !== 'UL' && el.tagName !== 'OL' && el.parentElement && el.parentElement.closest('blockquote,li') && el.tagName !== 'IMG' && el.tagName !== 'BLOCKQUOTE') continue;
     if (el.tagName === 'IMG') {
       const src = el.currentSrc || el.src || '';
@@ -874,10 +895,19 @@ impl App {
 
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context).with_bounds(bounds);
         // An empty private tab shows a small explanation instead of a blank page.
+        let builder = builder.with_url(urls::to_real(url));
         let builder = if private && url == "about:blank" {
-            builder.with_html(PRIVATE_HTML)
+            // Paint the explanation into the empty page with a script; this
+            // works the same on every platform (no special html loading).
+            let html = serde_json::to_string(PRIVATE_HTML).unwrap_or_default();
+            builder.with_initialization_script_for_main_only(
+                format!(
+                    "(()=>{{if(location.href!=='about:blank')return;const f=()=>{{document.documentElement.innerHTML={html};document.title='Private tab';}};if(document.readyState==='loading')addEventListener('DOMContentLoaded',f);else f();}})();"
+                ),
+                true,
+            )
         } else {
-            builder.with_url(urls::to_real(url))
+            builder
         };
         let builder = builder
             .with_initialization_script_for_main_only(TAB_INIT_SCRIPT, true)
